@@ -7,7 +7,7 @@ LABEL=local.desktoppet.lastleaf
 DEST="$HOME/Applications/마지막잎새.app"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
-./build.sh
+zsh ./build.sh   # ZIP 으로 받아 실행 권한이 빠져 있어도 되게
 
 # 예전 이름(Mongle)으로 설치된 것이 있으면 저장된 상태를 옮기고 정리한다
 OLD_LABEL=local.desktoppet.mongle
