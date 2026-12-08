@@ -24,8 +24,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSCalendarsFullAccessUsageDescription</key><string>회의 5분 전에 잎새가 알려 주려면 캘린더 일정을 읽어야 해요.</string>
-  <key>NSCalendarsUsageDescription</key><string>회의 5분 전에 잎새가 알려 주려면 캘린더 일정을 읽어야 해요.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>회의 전에 잎새가 알려 주려면 캘린더 일정을 읽어야 해요.</string>
+  <key>NSCalendarsUsageDescription</key><string>회의 전에 잎새가 알려 주려면 캘린더 일정을 읽어야 해요.</string>
 </dict>
 </plist>
 PLIST

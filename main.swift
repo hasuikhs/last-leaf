@@ -16,7 +16,6 @@ enum Config {
     static let gravity: CGFloat = 1900
     static let hungerPerSecond: CGFloat = 1.0 / 420 // 목마름: 약 7분이면 물을 찾음
     static let lookRadius: CGFloat = 220            // 이 거리 안으로 마우스가 오면 쳐다봄
-    static let meetingLead: TimeInterval = 5 * 60   // 회의 몇 초 전에 알려줄지
     static let focusLength: TimeInterval = 25 * 60  // 집중 모드 길이
     static let stretchAfter: TimeInterval = 60 * 60 // 이만큼 계속 쓰면 스트레칭 알림
     static let breakIdle: TimeInterval = 5 * 60     // 입력이 이만큼 없으면 쉰 것으로 본다
@@ -116,8 +115,11 @@ struct Look: Codable {
     var home: Home = .floor         // 사는 곳
     var screenID: UInt32?           // 지내는 모니터 (다시 연결되면 그리로 돌아간다)
     var screenFrac: Double?         // 그 모니터에서의 가로 자리 (0 ~ 1)
+    var meetingLead = 5             // 회의 몇 분 전에 알릴지 (meetingLeadChoices 중 하나)
     var calendarsOff: Set<String> = []   // 회의 알림에서 뺀 캘린더 (calendarIdentifier). 새 캘린더는 기본으로 켜진다
 
+    static let meetingLeadChoices = [1, 3, 5, 10, 15]
+    static func clampLead(_ v: Int) -> Int { meetingLeadChoices.contains(v) ? v : 5 }
     static let opacitySteps: [Double] = [1, 0.85, 0.7, 0.55, 0.4]
     static func clampOpacity(_ v: Double) -> Double { min(1, max(0.3, v)) }
     static let sizeSteps: [(label: String, value: Double)] = [("작게", 0.75), ("보통", 1), ("크게", 1.25)]
@@ -157,6 +159,7 @@ struct Look: Codable {
         home = (try? c.decodeIfPresent(String.self, forKey: .home)).flatMap { $0.flatMap(Home.init(rawValue:)) } ?? .floor
         screenID = try? c.decodeIfPresent(UInt32.self, forKey: .screenID)
         screenFrac = (try? c.decodeIfPresent(Double.self, forKey: .screenFrac)).flatMap { $0.map { min(1, max(0, $0)) } }
+        meetingLead = Look.clampLead((try? c.decodeIfPresent(Int.self, forKey: .meetingLead)).flatMap { $0 } ?? 5)
         calendarsOff = (try? c.decodeIfPresent(Set<String>.self, forKey: .calendarsOff)).flatMap { $0 } ?? []
         offWork = try c.decodeIfPresent(Int.self, forKey: .offWork).flatMap { (0..<1440).contains($0) ? $0 : nil } ?? Config.offWorkDefault
     }
@@ -4090,13 +4093,14 @@ final class Pet: NSObject {
 
 // MARK: - 캘린더
 
-/// 캘린더를 주기적으로 확인해 회의 시작 `Config.meetingLead` 전에 한 번씩 알린다
+/// 캘린더를 주기적으로 확인해 회의 시작 `leadMinutes()` 분 전에 한 번씩 알린다
 final class MeetingWatcher {
     private let store = EKEventStore()
     private var alerted = Set<String>()
     private var timer: Timer?
     private(set) var authorized = false
     var onAlert: ((EKEvent) -> Void)?
+    var leadMinutes: () -> Int = { 5 }   // 몇 분 전에 알릴지
     var hidden: Set<String> = []   // 알림에서 뺀 캘린더 id
 
     /// 일정 캘린더 전부 (계정 이름 → 캘린더 이름 순)
@@ -4163,7 +4167,7 @@ final class MeetingWatcher {
     }
 
     func check() {
-        for e in upcoming(within: Config.meetingLead) {
+        for e in upcoming(within: TimeInterval(leadMinutes() * 60)) {
             let key = "\(e.eventIdentifier ?? e.title ?? "")@\(e.startDate.timeIntervalSince1970)"
             guard !alerted.contains(key) else { continue }
             alerted.insert(key)
@@ -4435,6 +4439,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.pet.announceMeeting(title: event.title ?? "회의", start: event.startDate)
         }
         meetings.hidden = pet.look.calendarsOff
+        meetings.leadMinutes = { [weak self] in self?.pet.look.meetingLead ?? 5 }
         meetings.start()
         LegacyTokens.purge()
         pet.todaySchedule = { [weak self] in self?.meetings.todayRemaining() }
@@ -4768,6 +4773,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         routineMenu.addItem(.separator())
         let cals = meetings.eventCalendars()
         let onCount = cals.filter { !look.calendarsOff.contains($0.calendarIdentifier) }.count
+        let leadMenu = NSMenu()
+        for m in Look.meetingLeadChoices {
+            let item = leadMenu.addItem(withTitle: "\(m)분 전", action: #selector(setMeetingLead(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = m
+            item.state = look.meetingLead == m ? .on : .off
+        }
+        routineMenu.addItem(withTitle: "⏱ 회의 알림 시점 · \(look.meetingLead)분 전", action: nil, keyEquivalent: "").submenu = leadMenu
         routineMenu.addItem(withTitle: meetings.authorized ? "📅 회의 알림 캘린더 · \(onCount)/\(cals.count)개" : "📅 회의 알림 캘린더",
                             action: nil, keyEquivalent: "").submenu = calendarSubmenu()
         routineMenu.addItem(.separator())
@@ -5194,6 +5207,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(.separator())
         m.addItem(withTitle: "🔗 구글 캘린더 연결하기…", action: #selector(connectGoogleCalendar), keyEquivalent: "").target = self
         return m
+    }
+
+    @objc func setMeetingLead(_ sender: NSMenuItem) {
+        pet.look.meetingLead = Look.clampLead(sender.tag)
+        pet.look.save()
+        pet.say("⏱ 회의 \(pet.look.meetingLead)분 전에 알려 줄게요")
+        meetings.check()
+        rebuildRoutineMenu()
     }
 
     @objc func toggleCalendar(_ sender: NSMenuItem) {
