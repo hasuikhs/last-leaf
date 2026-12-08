@@ -15,7 +15,7 @@ enum Config {
     static let plantHeight: CGFloat = 120                // 줄기 끝 근처까지의 높이
     static let eyeY: CGFloat = 26                         // 토분 위 눈 높이
     static let gravity: CGFloat = 1900
-    static let hungerPerSecond: CGFloat = 1.0 / 420 // 목마름: 약 7분이면 물을 찾음
+    static let hungerPerSecond: CGFloat = 0.75 / (20 * 3600) // 목마름: 새싹은 물 주고 약 20시간 뒤 목마르다 (하루 한 번)
     static let lookRadius: CGFloat = 220            // 이 거리 안으로 마우스가 오면 쳐다봄
     static let focusLength: TimeInterval = 25 * 60  // 집중 모드 길이
     static let stretchAfter: TimeInterval = 60 * 60 // 이만큼 계속 쓰면 스트레칭 알림
@@ -1184,6 +1184,9 @@ final class Pet: NSObject {
     /// 테스트에서 바꿔 끼울 수 있는 시계와 '마지막 입력 후 지난 초'
     var clock: () -> Date = Date.init
     var leaveSoonDay: String?        // 퇴근 10분 전 알림을 한 날
+    var overtime: Int?               // 야근 중이면 퇴근 시각에서 지난 분 (퇴근 30분 뒤부터, 화면 앞에 있을 때만)
+    var overtimeDay: String?         // 야근 첫 인사를 한 날
+    var overtimeHourSaid = 0         // 야근 몇 시간째까지 말했는지
     var vacation = false             // 오늘이 휴가인지 (updateScene에서 매초 갱신)
     var restDay = false              // 오늘이 쉬는 날(휴가·주말)인지
     var idleSeconds: () -> TimeInterval = {
@@ -1202,6 +1205,7 @@ final class Pet: NSObject {
     var unlocked = SavedState.loadUnlocked()      // 씨앗으로 연 식물
     var freePick = SavedState.loadFreePick()      // 씨앗 없이 식물을 열 수 있는 첫 한 번이 남았는지
     var plantTop = Config.plantHeight     // 식물 꼭대기 높이 (말풍선을 그 위에 띄운다)   // 지금 키우지 않는 식물들
+    var lastTickWall: Date?               // 마지막 tick 의 시계 (잠자기 사이 흐른 시간을 재려고)
     var feedThirsty = true                // 물을 줄 때 목말랐는지 (과습 판단)
     var reviveLeaves: Int?                // 연출 중에는 잎 수를 그대로 보여 준다
     var reviveChange: Growth.Change?      // 연출이 끝나면 보여 줄 변화 (새 잎 등)
@@ -1465,7 +1469,7 @@ final class Pet: NSObject {
         let back = Date()
         let off = max(0, back.timeIntervalSince(saved.savedAt))
         let away = CGFloat(max(0, off - look.restSeconds(from: saved.savedAt, to: back)))
-        hunger = min(1, max(0, saved.hunger) + away * Config.hungerPerSecond)
+        hunger = min(1, max(0, saved.hunger) + away * Config.hungerPerSecond * saved.growth.species.thirstRate)
         followMouse = saved.followMouse
         growth = saved.growth
         stretchOn = saved.stretchOn
@@ -1669,6 +1673,29 @@ final class Pet: NSObject {
         return minute == 0 ? "\(part) \(h12)시" : "\(part) \(h12)시 \(minute)분"
     }
     /// 시각 알림 문장: "오후 3시예요", "오후 2시 30분이에요" (받침에 맞춰)
+    static let overtimeGrace = 30              // 퇴근 뒤 이만큼(분)은 정리 시간으로 봐준다
+    static let overtimeAway: TimeInterval = 10 * 60   // 이만큼 입력이 없으면 자리를 떴다고 본다
+
+    /// 야근 중이면 퇴근 시각에서 지난 분. 자정을 넘겨 밤샘(아침 7시 전)도 이어서 센다
+    static func overtimeMinutes(nowMin: Int, offWork: Int, workdayToday: Bool, workdayYesterday: Bool, idle: TimeInterval) -> Int? {
+        guard idle < overtimeAway else { return nil }
+        var past: Int?
+        if workdayToday, nowMin >= offWork { past = nowMin - offWork }
+        else if workdayYesterday, nowMin < Config.nightEnd * 60 { past = nowMin + 1440 - offWork }
+        guard let p = past, p >= overtimeGrace else { return nil }
+        return p
+    }
+
+    /// "1:05" 처럼 야근 시간 표
+    static func overtimeLabel(_ minutes: Int) -> String { "🌙 야근 \(minutes / 60):" + String(format: "%02d", minutes % 60) }
+
+    static let overtimeLines = [
+        "🌙 야근 %d시간째…\n저도 같이 버틸게요",
+        "☕ 커피 한 잔 할까요?\n야근 %d시간째예요",
+        "😪 야근 %d시간째…\n내일 일은 내일의 나에게!",
+        "🍜 야근 %d시간째\n저녁은 먹었어요?",
+    ]
+
     static func chimeText(hour: Int, minute: Int) -> String {
         let t = koreanTime(hour: hour, minute: minute)
         return "🕐 " + t + (Korean.hasBatchim(t) ? "이에요" : "예요")
@@ -1781,9 +1808,27 @@ final class Pet: NSObject {
             }
         }
 
-        // 밤에는 한동안 아무도 안 건드리면 졸고, 아침이 되면 깬다
+        // 야근: 퇴근 30분이 지났는데 화면 앞에 있으면 피곤한 얼굴로 곁을 지킨다
+        let yesterday = dayString(cal.date(byAdding: .day, value: -1, to: now) ?? now)
+        let wasOvertime = overtime != nil
+        overtime = Pet.overtimeMinutes(nowMin: nowMin, offWork: leaveAt, workdayToday: !restDay,
+                                       workdayYesterday: !look.isRest(yesterday), idle: idleSeconds())
+        if let ot = overtime, state != .sleeping, canChat {
+            let otDay = nowMin < leaveAt ? yesterday : today     // 자정을 넘긴 밤샘은 전날 야근으로 센다
+            if overtimeDay != otDay {
+                overtimeDay = otDay
+                overtimeHourSaid = ot / 60
+                say("🌙 퇴근 시간이 지났어요…\n오늘은 야근이에요? 같이 있을게요", duration: 8)
+            } else if ot / 60 > overtimeHourSaid {
+                overtimeHourSaid = ot / 60
+                say(String(format: Pet.overtimeLines.randomElement()!, ot / 60), duration: 8)
+            }
+        }
+        if wasOvertime != (overtime != nil) { view.needsDisplay = true }
+
+        // 밤에는 한동안 아무도 안 건드리면 졸고, 아침이 되면 깬다 (야근 중엔 같이 깨어 있는다)
         let night = hour >= Config.nightStart || hour < Config.nightEnd
-        if night, state == .idle, pendingMeeting == nil, !followMouse,
+        if night, overtime == nil, state == .idle, pendingMeeting == nil, !followMouse,
            now.timeIntervalSince(lastInteraction) >= Config.napAfterIdle {
             set(.sleeping, for: .infinity)
             nightNap = true
@@ -2226,9 +2271,22 @@ final class Pet: NSObject {
 
     // MARK: 루프
 
+    /// Mac 이 잠자는 동안은 tick 이 멈춘다. 깨어나면 그동안 흐른 시간(쉬는 날 빼고)만큼 목마름을 채운다.
+    /// 잎이 지는 방치는 켜져 있을 때만 센다 (밤새 덮어 둔 사이에 시들지는 않게)
+    func catchUpThirst() {
+        let now = clock()
+        defer { lastTickWall = now }
+        guard let last = lastTickWall else { return }
+        let gap = now.timeIntervalSince(last)
+        guard gap > 5 else { return }
+        let awake = max(0, gap - look.restSeconds(from: last, to: now))
+        hunger = min(1, hunger + Config.hungerPerSecond * growth.species.thirstRate * CGFloat(awake))
+    }
+
     func tick(_ dt: CGFloat) {
         time += dt
         if !restDay { hunger = min(1, hunger + Config.hungerPerSecond * growth.species.thirstRate * dt) }  // 쉬는 날엔 목마르지 않다
+        catchUpThirst()
         if growth.soggy > 0 { growth.dryOut(TimeInterval(dt)) }
 
         saveTimer -= dt
@@ -2652,6 +2710,11 @@ final class Pet: NSObject {
             drawPill(ctx, "🏖 휴가", at: CGPoint(x: cx + 80, y: gy + 66))
         } else if restDay {
             drawPill(ctx, "☕ 주말", at: CGPoint(x: cx + 80, y: gy + 66))
+        } else if let ot = overtime, state != .sleeping {
+            drawPill(ctx, Pet.overtimeLabel(ot), at: CGPoint(x: cx + 80, y: gy + 66))
+        }
+        if overtime != nil, state != .sleeping, state != .dragging, state != .airborne {
+            drawMug(ctx, at: CGPoint(x: cx + 50, y: gy))   // 화분 옆 커피 한 잔
         }
         if look.slackOn, let badge = slackBadge {
             drawPill(ctx, badge.isEmpty ? "💬" : "💬 \(badge)", at: CGPoint(x: cx - 80, y: gy + 66))
@@ -2724,6 +2787,7 @@ final class Pet: NSObject {
     func drawFace(_ ctx: CGContext, thirst: CGFloat, wilt: CGFloat) {
         var eyes = Eyes.open, mouth = Mouth.smile, brows = Brows.none
         var cheek: CGFloat = 1
+        var tired = false
         switch state {
         case .sleeping: eyes = .closed; mouth = .flat
         case .happy: eyes = .happy; mouth = .grin; cheek = 1.5
@@ -2740,6 +2804,8 @@ final class Pet: NSObject {
                 eyes = .happy; mouth = .grin; cheek = 1.5        // 햇빛: 눈부시게 행복
             } else if growth.soggy >= 0.5 {
                 brows = .sad; mouth = .flat; cheek = 0.6         // 과습: 물에 불어 기운 없음
+            } else if overtime != nil {
+                eyes = .half; mouth = .flat; cheek = 0.5; tired = true   // 야근: 퀭한 눈에 다크서클
             } else if lowBattery {
                 eyes = .half; mouth = .flat                      // 배터리 부족: 졸림
             } else if look.decorOn, scene.blizzard {
@@ -2781,6 +2847,13 @@ final class Pet: NSObject {
             let cw = 12 * (cheek > 1 ? 1.15 : 1)
             ctx.fillEllipse(in: CGRect(x: ex + side * 6 - cw / 2, y: 15, width: cw, height: 7))
 
+            if tired {   // 다크서클
+                ctx.setStrokeColor(NSColor(calibratedRed: 0.45, green: 0.35, blue: 0.55, alpha: 0.45).cgColor)
+                ctx.setLineWidth(1.6); ctx.setLineCap(.round)
+                ctx.move(to: CGPoint(x: ex - 4.5, y: eyeY - 5))
+                ctx.addQuadCurve(to: CGPoint(x: ex + 4.5, y: eyeY - 5), control: CGPoint(x: ex, y: eyeY - 8.5))
+                ctx.strokePath()
+            }
             ctx.setStrokeColor(line); ctx.setLineWidth(2.4)
             switch eyes {
             case .closed:
@@ -2999,7 +3072,8 @@ final class Pet: NSObject {
                                                                 .foregroundColor: Config.lineColor])
         let sz = str.size()
         let r = CGRect(x: c.x - sz.width / 2 - 7, y: c.y - sz.height / 2 - 3, width: sz.width + 14, height: sz.height + 6)
-        let pill = CGPath(roundedRect: r, cornerWidth: r.height / 2, cornerHeight: r.height / 2, transform: nil)
+        let corner: CGFloat = 6   // 말풍선처럼 살짝만 둥글게 (알약 모양은 너무 동글동글해 보인다)
+        let pill = CGPath(roundedRect: r, cornerWidth: corner, cornerHeight: corner, transform: nil)
         ctx.setFillColor(NSColor.white.withAlphaComponent(0.95).cgColor); ctx.addPath(pill); ctx.fillPath()
         ctx.setStrokeColor(Config.lineColor.withAlphaComponent(0.7).cgColor); ctx.setLineWidth(1.4); ctx.addPath(pill); ctx.strokePath()
         str.draw(at: CGPoint(x: r.minX + 7, y: r.minY + 3))
@@ -4098,6 +4172,49 @@ final class Pet: NSObject {
         ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.85, blue: 0.3, alpha: 1).cgColor); ctx.fillEllipse(in: center)
     }
 
+    /// 야근 커피잔: 토분과 같은 갈색 테두리의 작은 머그, 김이 모락모락
+    func drawMug(_ ctx: CGContext, at base: CGPoint) {
+        let w: CGFloat = 15, h: CGFloat = 14
+        let body = CGRect(x: base.x - w / 2, y: base.y, width: w, height: h)
+        ctx.saveGState()
+        ctx.setLineWidth(2); ctx.setLineJoin(.round); ctx.setLineCap(.round)
+        ctx.setStrokeColor(Config.lineColor.cgColor)
+        // 손잡이
+        let handle = CGRect(x: body.maxX - 3, y: base.y + 3, width: 8, height: 7.5)
+        ctx.strokeEllipse(in: handle)
+        // 몸통: 아래가 둥근 컵
+        let cup = CGMutablePath()
+        cup.move(to: CGPoint(x: body.minX, y: body.maxY))
+        cup.addLine(to: CGPoint(x: body.minX, y: body.minY + 4))
+        cup.addQuadCurve(to: CGPoint(x: body.minX + 4, y: body.minY), control: CGPoint(x: body.minX, y: body.minY))
+        cup.addLine(to: CGPoint(x: body.maxX - 4, y: body.minY))
+        cup.addQuadCurve(to: CGPoint(x: body.maxX, y: body.minY + 4), control: CGPoint(x: body.maxX, y: body.minY))
+        cup.addLine(to: CGPoint(x: body.maxX, y: body.maxY))
+        cup.closeSubpath()
+        ctx.setFillColor(NSColor(calibratedRed: 0.97, green: 0.95, blue: 0.90, alpha: 1).cgColor)
+        ctx.addPath(cup); ctx.fillPath()
+        // 띠 무늬
+        ctx.setFillColor(Config.potColor.withAlphaComponent(0.8).cgColor)
+        ctx.fill(CGRect(x: body.minX, y: base.y + 5, width: w, height: 3))
+        ctx.addPath(cup); ctx.strokePath()
+        // 커피
+        ctx.setFillColor(NSColor(calibratedRed: 0.42, green: 0.26, blue: 0.14, alpha: 1).cgColor)
+        ctx.fillEllipse(in: CGRect(x: body.minX + 1.5, y: body.maxY - 2.2, width: w - 3, height: 3.4))
+        // 김: 천천히 피어오르는 두 줄
+        ctx.setLineWidth(1.6)
+        for (i, dx) in [CGFloat(-3), 3].enumerated() {
+            let phase = time * 1.6 + CGFloat(i) * 1.7
+            let a = 0.35 + 0.25 * sin(phase)
+            ctx.setStrokeColor(NSColor(calibratedWhite: 0.6, alpha: a).cgColor)
+            let x0 = base.x + dx, y0 = body.maxY + 3
+            ctx.move(to: CGPoint(x: x0, y: y0))
+            ctx.addCurve(to: CGPoint(x: x0, y: y0 + 10),
+                         control1: CGPoint(x: x0 + 3 + sin(phase), y: y0 + 3), control2: CGPoint(x: x0 - 3, y: y0 + 7))
+            ctx.strokePath()
+        }
+        ctx.restoreGState()
+    }
+
     func drawText(_ s: String, at p: CGPoint, size: CGFloat, color: NSColor) {
         let str = NSAttributedString(string: s, attributes: [.font: NSFont.boldSystemFont(ofSize: size), .foregroundColor: color])
         let sz = str.size()
@@ -4454,6 +4571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var focusItem: NSMenuItem!
     var hideItem: NSMenuItem!
     var growthItem: NSMenuItem!
+    var waterItem: NSMenuItem!
     var hotKey: HotKey?
     // 하위 메뉴: 내 화분(돌보기) · 꾸미기(모습) · 알림·일과 · 설정. 메뉴를 열 때마다 새로 채운다
     let potMenu = NSMenu()
@@ -4547,7 +4665,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false   // 상태 줄·'다음 회의' 줄을 직접 켜고 끈다
         growthItem = menu.addItem(withTitle: "🌱", action: nil, keyEquivalent: "")
         growthItem.isEnabled = false    // 지금 식물 상태 (누를 수 없음)
-        menu.addItem(withTitle: "💧 물 주기", action: #selector(feed), keyEquivalent: "f").target = self
+        waterItem = menu.addItem(withTitle: "💧 물 주기", action: #selector(feed), keyEquivalent: "f")
+        waterItem.target = self
         sleepItem = menu.addItem(withTitle: "💤 재우기", action: #selector(toggleSleep), keyEquivalent: "s")
         sleepItem.target = self
         menu.addItem(withTitle: "✨ 이리 와!", action: #selector(comeHere), keyEquivalent: "").target = self
@@ -4588,6 +4707,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             focusItem.title = "🎯 집중 \(Int(Config.focusLength / 60))분"
         }
         growthItem.title = AppDelegate.growthLine(pet.growth)
+        waterItem.title = AppDelegate.waterTitle(hunger: pet.hunger, rate: pet.growth.species.thirstRate,
+                                                 restDay: pet.restDay, neglect: pet.growth.neglect)
         rebuildPotMenu()
         rebuildDecorMenu()
         rebuildRoutineMenu()
@@ -4606,6 +4727,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 꾸미기 하위 메뉴: 소품(잠긴 것은 조건 표시), 모습 켜고 끄기, 날씨 지역, 생일
     /// "🌵 선인장 2대째 · 잎 4장 · 🌸 · 🍅 2 · 연속 5일 · ☀️ 1/4 · 💧 과습"
+    /// "약 20분" · "약 3시간" · "약 2일"
+    static func roughly(_ secs: Double) -> String {
+        let mins = max(1, Int((secs / 60).rounded()))
+        if mins >= 36 * 60 { return "약 \(Int((Double(mins) / 1440).rounded()))일" }
+        if mins >= 60 { return "약 \(Int((Double(mins) / 60).rounded()))시간" }
+        return "약 \(mins)분"
+    }
+
+    /// 물 주기 메뉴 줄: 남은 물 게이지와 지금 상태, 다음 단계까지 남은 시간
+    static func waterTitle(hunger: CGFloat, rate: CGFloat, restDay: Bool, neglect: TimeInterval) -> String {
+        let h = min(1, max(0, hunger))
+        let filled = Int(((1 - h) * 5).rounded(.up))
+        let gauge = String(repeating: "▰", count: filled) + String(repeating: "▱", count: 5 - filled)
+        let perSec = Double(Config.hungerPerSecond * max(rate, 0.01))
+        let until = { (level: CGFloat) in roughly(Double(level - h) / perSec) }
+        let state: String
+        if h >= 1 {
+            let leafIn = Config.neglectPerLeaf - neglect.truncatingRemainder(dividingBy: Config.neglectPerLeaf)
+            state = (neglect > 0 ? "🥀 시들고 있어요!" : "🏜️ 바싹 말랐어요!") + " · \(roughly(leafIn)) 뒤 잎이 져요"
+        } else if h > 0.75 {
+            state = "🥵 목말라요" + (restDay ? "" : " · \(until(1)) 뒤 바싹 마름")
+        } else if restDay {
+            state = "☕ 쉬는 날이라 목마르지 않아요"
+        } else if h >= 0.5 {
+            state = "조금 말랐어요 · \(until(0.75)) 뒤 목마름"
+        } else {
+            state = "촉촉해요 · \(until(0.75)) 뒤 목마름"
+        }
+        return "💧 물 주기 · \(gauge) \(state)"
+    }
+
     static func growthLine(_ g: Growth) -> String {
         var parts = ["\(g.species.emoji) \(g.species.title)\(g.generation > 1 ? " \(g.generation)대째" : "")"]
         let branchy = g.species == .cactus || g.species.isBonsai
