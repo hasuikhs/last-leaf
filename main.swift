@@ -4,6 +4,7 @@ import AppKit
 import EventKit
 import Carbon.HIToolbox
 import IOKit.ps
+import ServiceManagement
 
 // MARK: - 설정
 
@@ -101,6 +102,7 @@ struct Look: Codable {
     var decorOn = true              // 계절·시간·날씨·기념일 모습
     var anticsOn = true             // 가끔 혼자 놀기
     var autoHideOn = true           // 화면 공유·전체화면이면 숨기
+    var loginSetUp = false          // 처음 켰을 때 로그인 시 켜기를 정했는지 (DMG 로 깐 경우 한 번 켜 준다)
     var slackOn = true              // 슬랙 새 메시지 표시
     var chimeEvery = 30             // 시각 알림 간격(분): 10, 15, 30, 60
     var greetedDay: String?         // 기념일 인사를 한 날
@@ -146,6 +148,7 @@ struct Look: Codable {
         decorOn = try c.decodeIfPresent(Bool.self, forKey: .decorOn) ?? true
         anticsOn = try c.decodeIfPresent(Bool.self, forKey: .anticsOn) ?? true
         autoHideOn = try c.decodeIfPresent(Bool.self, forKey: .autoHideOn) ?? true
+        loginSetUp = (try? c.decodeIfPresent(Bool.self, forKey: .loginSetUp)).flatMap { $0 } ?? false
         slackOn = try c.decodeIfPresent(Bool.self, forKey: .slackOn) ?? true
         chimeEvery = try c.decodeIfPresent(Int.self, forKey: .chimeEvery) ?? 30
         greetedDay = try c.decodeIfPresent(String.self, forKey: .greetedDay)
@@ -381,7 +384,7 @@ struct Scene: Equatable {
                 // 중국 음력과 하루 어긋나는 해는 우주항공청 월력요항 날짜를 쓴다
                 hit = hit || Pet.dayFormat.string(from: d) == fixed
             } else {
-                let c = lunar.dateComponents([.month, .day, .isLeapMonth], from: d)
+                let c = lunar.dateComponents(in: lunar.timeZone, from: d)   // 윤달 여부까지 (macOS 13 에서도 되게)
                 hit = hit || (c.month == 1 && c.day == 1 && c.isLeapMonth != true)
             }
         }
@@ -1250,6 +1253,10 @@ final class Pet: NSObject {
     var userMoved = false     // 사용자가 옮겼으면 다음 착지 때 지내는 모니터를 새로 기억한다
     var dodge: CGFloat = 0    // 마우스를 피해 흐려진 정도 (0 ~ 1)
     var dodgeNear = false     // 지금 마우스를 피하는 중인지 (막 피하기 시작한 순간을 알려고)
+    var bubbleRect: CGRect?   // 마지막으로 그린 말풍선 자리 (뷰 좌표)
+    var backFade: CGFloat = 0     // 마우스가 잎새 창의 빈 자리에 있어 배경 장식(구름·별·노을·햇빛·파티클)이 흐려진 정도
+    var backFadeOpen = false
+    var bubbleFade: CGFloat = 0   // 마우스가 말풍선 위에 있어 흐려진 정도 (0 ~ 1). 말풍선은 마우스를 뒤 창에 넘긴다
     var dodgeSide: CGFloat = 1   // 피하는 쪽 (+1 오른쪽, -1 왼쪽): 마우스 반대쪽
     var dodgeLastSaid: Date?     // 같은 말을 너무 자주 하지 않게
     var dodgeCount = 0           // 이번 실행에서 피한 횟수 (처음 몇 번은 만지는 방법도 알려 준다)
@@ -1393,6 +1400,14 @@ final class Pet: NSObject {
         let body = CGRect(x: origin.x + (cx - 62) * s, y: origin.y + (gy - 8) * s,
                           width: 124 * s, height: (plantTop + 28) * s).insetBy(dx: -14, dy: -14)
         let near = look.dodgeOn && !isHidden && state != .dragging && !option && body.contains(mouse)
+        // 화분·식물 위가 아니면 (말풍선 포함) 마우스를 뒤 창(전체 화면 슬랙 등)에 그대로 넘긴다
+        let solid = state == .dragging || hitsPet(mouse)
+        let overBubble = !solid && message != nil && bubbleScreenRect.map { $0.contains(mouse) } == true
+        bubbleFade += ((overBubble ? 1 : 0) - bubbleFade) * min(1, dt * 10)
+        if !overBubble, bubbleFade < 0.01 { bubbleFade = 0 }
+        let overBack = !solid && !isHidden && window.frame.contains(mouse)
+        backFade += ((overBack ? 1 : 0) - backFade) * min(1, dt * 10)
+        if !overBack, backFade < 0.01 { backFade = 0 }
         if near, !dodgeNear { startDodge(mouse: mouse) }
         dodgeNear = near
         dodge += ((near ? 1 : 0) - dodge) * min(1, dt * 7)
@@ -1402,7 +1417,23 @@ final class Pet: NSObject {
         if !talking { dodgeLine = nil }
         let a = CGFloat(look.opacity) * (1 - (talking ? 0.35 : 0.78) * dodge)
         if abs(window.alphaValue - a) > 0.002 { window.alphaValue = a }
-        if window.ignoresMouseEvents != near { window.ignoresMouseEvents = near }
+        let pass = near || !solid
+        if window.ignoresMouseEvents != pass { window.ignoresMouseEvents = pass }
+    }
+
+    /// 마우스(화면 좌표)가 화분·식물 위에 있는지. 여기서만 잎새가 마우스를 받는다
+    func hitsPet(_ mouse: CGPoint) -> Bool {
+        let s = scale
+        let body = CGRect(x: origin.x + (cx - 62) * s, y: origin.y + (gy - 8) * s,
+                          width: 124 * s, height: (plantTop + 28) * s)
+        return body.contains(mouse)
+    }
+
+    /// 말풍선 자리 (화면 좌표)
+    var bubbleScreenRect: CGRect? {
+        guard let b = bubbleRect else { return nil }
+        let s = scale
+        return CGRect(x: origin.x + b.minX * s, y: origin.y + b.minY * s, width: b.width * s, height: b.height * s)
     }
 
     /// 막 피하기 시작: 마우스 반대쪽으로 몸을 빼고, 놀란 표정에 "!" 를 띄우고, 가끔 한마디 (처음 몇 번은 만지는 방법도)
@@ -1975,7 +2006,7 @@ final class Pet: NSObject {
             } else {
                 head = "💬 슬랙에 새 소식이 있어요"
             }
-            let text = head + "\n(눌러서 슬랙 열기)"
+            let text = head + "\n(화분을 누르면 슬랙 열기)"
             say(text, duration: 5)
             pendingLink = (text, Pet.slackURL)
         }
@@ -2486,12 +2517,15 @@ final class Pet: NSObject {
             ctx.fillEllipse(in: CGRect(x: cx - bw * 0.5, y: gy - 5, width: bw, height: 9))
         }
 
+        // 배경 장식: 마우스가 빈 자리에 오면 비쳐 보이게 흐려진다
+        beginBackFade(ctx)
         if sunTime > 0 { drawSun(ctx, alpha: sunK) }
 
         // 밤하늘 별, 흐린 날 구름 (창 좌표)
         if decor, sc.part == .night, sc.sunny { drawStars(ctx) }
         if decor, sc.part == .evening, sc.sunny { drawSunset(ctx, progress: sc.duskProgress) }
         if decor, sc.sky == .cloudy { drawCloud(ctx, at: CGPoint(x: cx - 82 + sin(time * 0.25) * 8, y: gy + 178)) }
+        endBackFade(ctx)
 
         // 해 질 녘에는 잎새 전체에 노을빛을 얹는다
         let dusk = decor && sc.part == .evening && sc.sunny
@@ -2624,6 +2658,7 @@ final class Pet: NSObject {
         }
 
         // 파티클
+        beginBackFade(ctx)
         for p in particles {
             if p.text == Particle.rainStreak {
                 // 빗줄기는 떨어지는 방향과 같은 방향의 짧은 선
@@ -2657,11 +2692,28 @@ final class Pet: NSObject {
             drawText(p.text, at: p.pos, size: p.size, color: p.color.withAlphaComponent(min(1, p.life / p.maxLife * 1.5)))
         }
 
+        endBackFade(ctx)
+
         // 말풍선
         if let message {
             drawBubble(message, ctx: ctx, top: gy + bob + (plantTop + 24) * sy,
                        roof: (currentScreen.maxY - origin.y) / scale)
         }
+    }
+
+    /// 배경 장식을 흐리게 그리기 시작/끝 (흐려지지 않았으면 아무것도 안 한다)
+    func beginBackFade(_ ctx: CGContext) {
+        guard backFade > 0, !backFadeOpen else { return }
+        backFadeOpen = true
+        ctx.saveGState()
+        ctx.setAlpha(1 - 0.85 * backFade)
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+    }
+    func endBackFade(_ ctx: CGContext) {
+        guard backFadeOpen else { return }
+        backFadeOpen = false
+        ctx.endTransparencyLayer()
+        ctx.restoreGState()
     }
 
     enum Eyes { case open, closed, happy, round, half, squeeze }
@@ -4065,7 +4117,8 @@ final class Pet: NSObject {
         let sz = str.size()
         let w = min(Config.windowSize.width - 8, sz.width + 28), h = sz.height + 16
         let rect = CGRect(x: cx - w / 2, y: max(gy + 16, min(top + 10, roof - 6 - h)), width: w, height: h)
-        let alpha = min(1, messageTimer * 4)
+        bubbleRect = rect.insetBy(dx: -4, dy: -4).union(CGRect(x: rect.minX, y: rect.minY - 12, width: rect.width, height: 12))
+        let alpha = min(1, messageTimer * 4) * (1 - 0.8 * bubbleFade)   // 마우스가 올라가면 비쳐 보이게
         let border = isMeeting ? Config.alertColor : Config.lineColor
 
         // 말풍선과 꼬리를 한 윤곽선으로: 아래 변 가운데에서 꼬리가 이어져 나온다
@@ -4442,6 +4495,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         meetings.leadMinutes = { [weak self] in self?.pet.look.meetingLead ?? 5 }
         meetings.start()
         LegacyTokens.purge()
+        // DMG 로 처음 깔았으면 로그인할 때 같이 켜지게 해 둔다 (설정에서 끌 수 있다)
+        if !pet.look.loginSetUp, Bundle.main.bundleIdentifier != nil {
+            pet.look.loginSetUp = true
+            pet.look.save()
+            if !LoginLaunch.viaAgent, LoginLaunch.available, LoginLaunch.set(true) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+                    self?.pet.say("🚀 Mac을 켜면 저도 같이 켜질게요\n(⚙️ 설정에서 끌 수 있어요)", duration: 7)
+                }
+            }
+        }
         pet.todaySchedule = { [weak self] in self?.meetings.todayRemaining() }
         pet.onHiddenAlert = { [weak self] alerted in
             self?.statusItem.button?.title = alerted ? "🌿📅" : "🌿"
@@ -4813,6 +4876,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let slackItem = settingsMenu.addItem(withTitle: slackTitle, action: #selector(toggleSlack), keyEquivalent: "")
         slackItem.target = self
         slackItem.state = look.slackOn && SlackBadge.trusted ? .on : .off
+        let loginItem = settingsMenu.addItem(withTitle: "🚀 로그인할 때 켜기", action: LoginLaunch.available ? #selector(toggleLoginLaunch) : nil, keyEquivalent: "")
+        loginItem.target = self
+        loginItem.state = LoginLaunch.isOn ? .on : .off
         settingsMenu.addItem(.separator())
         let homeMenu = NSMenu()
         for h in Look.Home.allCases {
@@ -5121,6 +5187,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func comeHere() { pet.comeHere() }
     @objc func toggleHidden() { pet.toggleHiddenByUser() }
+    @objc func toggleLoginLaunch() {
+        let want = !LoginLaunch.isOn
+        let now = LoginLaunch.set(want)
+        if now == want {
+            pet.say(now ? "🚀 Mac을 켜면 저도 같이 켜질게요" : "다음부턴 직접 켜 주세요")
+        } else {
+            pet.say("로그인 항목을 못 바꿨어요\n시스템 설정 › 일반 › 로그인 항목에서 바꿔 주세요")
+        }
+        rebuildSettingsMenu()
+    }
     @objc func toggleAutoHide() {
         pet.look.autoHideOn.toggle()
         pet.look.save()
@@ -5227,7 +5303,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rebuildRoutineMenu()
     }
 
-    /// 구글 캘린더는 macOS 인터넷 계정에 구글을 추가하면 캘린더 앱을 거쳐 들어온다 (따로 로그인할 필요 없음)
+    /// 로그인할 때 켜기: install.sh 로 깔았으면 LaunchAgent 가, DMG 로 깔았으면 로그인 항목(SMAppService, macOS 13+)이 맡는다
+enum LoginLaunch {
+    static let label = "local.desktoppet.lastleaf"
+    static var agentPlist: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist")
+    }
+    static var viaAgent: Bool { FileManager.default.fileExists(atPath: agentPlist.path) }
+    static var viaLoginItem: Bool {
+        if #available(macOS 13, *) { return SMAppService.mainApp.status == .enabled }
+        return false
+    }
+    static var isOn: Bool { viaAgent || viaLoginItem }
+    /// 켜고 끌 수 있는지 (macOS 12 에선 로그인 항목을 앱이 직접 못 넣는다)
+    static var available: Bool {
+        if #available(macOS 13, *) { return Bundle.main.bundleIdentifier != nil }
+        return viaAgent
+    }
+    /// 바라는 상태로 바꾸고, 바뀐 뒤 상태를 돌려준다
+    @discardableResult static func set(_ on: Bool) -> Bool {
+        if on {
+            guard !isOn else { return true }
+            if #available(macOS 13, *) { try? SMAppService.mainApp.register() }
+        } else {
+            if viaAgent { try? FileManager.default.removeItem(at: agentPlist) }   // 다음 로그인부터 안 켜진다
+            if #available(macOS 13, *), viaLoginItem { try? SMAppService.mainApp.unregister() }
+        }
+        return isOn
+    }
+}
+
+/// 구글 캘린더는 macOS 인터넷 계정에 구글을 추가하면 캘린더 앱을 거쳐 들어온다 (따로 로그인할 필요 없음)
     @objc func connectGoogleCalendar() {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
@@ -5268,6 +5374,11 @@ if (CommandLine.arguments.count >= 2 && LeafCLI.commands.contains(CommandLine.ar
 }
 
 let app = NSApplication.shared
+// 이미 떠 있으면 (설치본과 DMG 본을 같이 켰을 때 등) 하나만 남긴다
+if let id = Bundle.main.bundleIdentifier,
+   NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: { $0.processIdentifier != getpid() }) {
+    exit(0)
+}
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
