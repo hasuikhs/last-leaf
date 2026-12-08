@@ -1,12 +1,12 @@
 #!/bin/zsh
-# 마지막잎새 빌드: ./build.sh  →  build/마지막잎새.app
+# LastLeaf 빌드: ./build.sh  →  build/LastLeaf.app
 #   UNIVERSAL=1 ./build.sh  : Apple 실리콘·Intel 둘 다 도는 앱 (배포용, package.sh 가 쓴다)
 set -e
 cd "$(dirname "$0")"
 
 VERSION="1.1"
-APP="build/마지막잎새.app"
-rm -rf "$APP"
+APP="build/LastLeaf.app"
+rm -rf "$APP" "build/마지막잎새.app"   # 예전 이름으로 빌드한 것도 치운다
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 if [[ "$UNIVERSAL" == 1 ]]; then
@@ -25,8 +25,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>마지막잎새</string>
-  <key>CFBundleDisplayName</key><string>마지막잎새</string>
+  <key>CFBundleName</key><string>LastLeaf</string>
+  <key>CFBundleDisplayName</key><string>LastLeaf</string>
   <key>CFBundleIdentifier</key><string>local.desktoppet.lastleaf</string>
   <key>CFBundleExecutable</key><string>LastLeaf</string>
   <key>CFBundlePackageType</key><string>APPL</string>

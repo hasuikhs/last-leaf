@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 마지막잎새 한 줄 설치 (개발 도구 필요 없음):
+# LastLeaf 한 줄 설치 (개발 도구 필요 없음):
 #   curl -fsSL https://raw.githubusercontent.com/hasuikhs/last-leaf/main/get.sh | zsh
 # 최신 릴리스 DMG 를 받아 응용 프로그램 폴더에 넣고 켠다.
 # 터미널로 받은 파일에는 '인터넷에서 받음' 표시가 붙지 않아 "확인되지 않은 개발자" 창 없이 열린다.
@@ -8,7 +8,8 @@
 set -e
 
 REPO="hasuikhs/last-leaf"
-APP_NAME="마지막잎새.app"
+APP_NAME="LastLeaf.app"
+OLD_APP_NAME="마지막잎새.app"   # 예전 이름: 그 이름으로 묶인 릴리스도 받고, 깔려 있던 예전 앱은 치운다
 
 say() { print -r -- "🌿 $1" }
 fail() { print -r -- "❌ $1" >&2; exit 1 }
@@ -32,7 +33,9 @@ say "$tag 내려받는 중…"
 curl -fL --progress-bar -o "$TMP/LastLeaf.dmg" "$url" || fail "내려받기에 실패했어요."
 mkdir -p "$MNT"
 hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$TMP/LastLeaf.dmg" >/dev/null 2>&1 || fail "DMG 를 열지 못했어요."
-[[ -d "$MNT/$APP_NAME" ]] || fail "DMG 안에 앱이 없어요."
+SRC="$MNT/$APP_NAME"
+[[ -d "$SRC" ]] || SRC="$MNT/$OLD_APP_NAME"
+[[ -d "$SRC" ]] || fail "DMG 안에 앱이 없어요."
 
 if [[ -z "$DEST_DIR" ]]; then
   if [[ -w /Applications ]]; then DEST_DIR=/Applications; else DEST_DIR="$HOME/Applications"; fi
@@ -46,8 +49,8 @@ if pgrep -x LastLeaf >/dev/null 2>&1 && [[ -z "$NO_OPEN" ]]; then
   pkill -x LastLeaf || true
   sleep 1
 fi
-rm -rf "$DEST"
-ditto "$MNT/$APP_NAME" "$DEST"
+rm -rf "$DEST" "$DEST_DIR/$OLD_APP_NAME"
+ditto "$SRC" "$DEST"
 xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true   # 브라우저로 받은 예전 설치본에 붙은 표시도 지운다
 
 say "설치 완료: $DEST"

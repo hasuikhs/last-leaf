@@ -1,6 +1,7 @@
-// 마지막잎새 — 황토색 토분에 잎 세 장, 화면 아래에 사는 데스크톱 펫
+// LastLeaf — 황토색 토분에 잎 세 장, 화면 아래에 사는 데스크톱 펫
 // 시키지 않으면 가만히 있고, 회의·집중·휴식 때만 알려 준다. 물을 잘 주면 자라고, 오래 두면 시든다.
 import AppKit
+import SwiftUI
 import QuartzCore
 import EventKit
 import Carbon.HIToolbox
@@ -18,9 +19,10 @@ enum Config {
     static let gravity: CGFloat = 1900
     static let hungerPerSecond: CGFloat = 0.75 / (20 * 3600) // 목마름: 새싹은 물 주고 약 20시간 뒤 목마르다 (하루 한 번)
     static let lookRadius: CGFloat = 220            // 이 거리 안으로 마우스가 오면 쳐다봄
-    static let focusLength: TimeInterval = 25 * 60  // 집중 모드 길이
+    static let focusUnit: TimeInterval = 25 * 60    // 집중 이만큼마다 햇빛 하나 (집중 길이는 look.focusMinutes)
     static let stretchAfter: TimeInterval = 60 * 60 // 이만큼 계속 쓰면 스트레칭 알림
     static let breakIdle: TimeInterval = 5 * 60     // 입력이 이만큼 없으면 쉰 것으로 본다
+    static let waterBreakIdle: TimeInterval = 20 * 60   // 이만큼 자리를 비우면 물 마시기 알림을 처음부터 다시 센다
     static let neglectPerLeaf: TimeInterval = 6 * 3600  // 목마름이 꽉 찬 채 켜져 있으면 이 시간마다 잎이 진다
     static let offWorkDefault = 17 * 60             // 퇴근 시각 기본값 (분, 17:00). 메뉴에서 바꾼다
     static let reviveDuration: CGFloat = 2.8        // 마지막 잎새가 되살아나는 연출 길이
@@ -101,11 +103,16 @@ struct Look: Codable {
     var lat: Double?
     var lon: Double?
     var decorOn = true              // 계절·시간·날씨·기념일 모습
+    var skyOn = true                // 그중 날씨·배경 그림 (비·눈·꽃잎·반짝임, 별·노을·구름, 날씨에 따른 몸짓·표정).
+                                    // 꺼도 날씨 알림과 비로 물 주기는 그대로, 계절·기념일 꾸밈도 그대로
     var anticsOn = true             // 가끔 혼자 놀기
-    var autoHideOn = true           // 화면 공유·전체화면이면 숨기
+    var autoHideOn = true           // 화면 공유·미러링·전체화면이면 숨기
     var loginSetUp = false          // 처음 켰을 때 로그인 시 켜기를 정했는지 (DMG 로 깐 경우 한 번 켜 준다)
     var slackOn = true              // 슬랙 새 메시지 표시
+    var workOn = true               // 출근 모드: 스트레칭·물·시각·회의·퇴근·야근·슬랙을 한 번에 켜고 끈다
     var chimeEvery = 30             // 시각 알림 간격(분): 10, 15, 30, 60
+    var waterEvery = 60             // 물 마시기 알림 간격(분): 60, 90, 120
+    var focusMinutes = 25           // 집중 길이(분): 25, 50, 75
     var greetedDay: String?         // 기념일 인사를 한 날
     var vacationStart: String?      // 휴가 첫날 "yyyy-MM-dd"
     var vacationEnd: String?        // 휴가 마지막 날 "yyyy-MM-dd"
@@ -147,11 +154,15 @@ struct Look: Codable {
         lat = try c.decodeIfPresent(Double.self, forKey: .lat)
         lon = try c.decodeIfPresent(Double.self, forKey: .lon)
         decorOn = try c.decodeIfPresent(Bool.self, forKey: .decorOn) ?? true
+        skyOn = try c.decodeIfPresent(Bool.self, forKey: .skyOn) ?? true
         anticsOn = try c.decodeIfPresent(Bool.self, forKey: .anticsOn) ?? true
         autoHideOn = try c.decodeIfPresent(Bool.self, forKey: .autoHideOn) ?? true
         loginSetUp = (try? c.decodeIfPresent(Bool.self, forKey: .loginSetUp)).flatMap { $0 } ?? false
         slackOn = try c.decodeIfPresent(Bool.self, forKey: .slackOn) ?? true
+        workOn = try c.decodeIfPresent(Bool.self, forKey: .workOn) ?? true
         chimeEvery = try c.decodeIfPresent(Int.self, forKey: .chimeEvery) ?? 30
+        waterEvery = try c.decodeIfPresent(Int.self, forKey: .waterEvery) ?? 60
+        focusMinutes = try c.decodeIfPresent(Int.self, forKey: .focusMinutes) ?? 25
         greetedDay = try c.decodeIfPresent(String.self, forKey: .greetedDay)
         vacationStart = try c.decodeIfPresent(String.self, forKey: .vacationStart)
         vacationEnd = try c.decodeIfPresent(String.self, forKey: .vacationEnd)
@@ -288,16 +299,13 @@ struct PlantSeason: Equatable {
     }
 }
 enum DayPart { case morning, day, evening, night }
-enum Sky { case clear, cloudy, rain, snow, storm }
+enum Sky { case clear, cloudy, rain, snow }   // 비·눈은 세기 없이 한 가지 모습 (뇌우는 비로 본다)
 enum Holiday { case christmas, seollal, birthday }
 
 struct WeatherNow {
     var sky: Sky
     var temp: Double
     var at: Date
-    var wind: Double = 0        // 풍속 km/h (지상 10m)
-    var windFrom: Double = 270  // 바람이 불어오는 방향 (도, 북=0·동=90)
-    var precip: Double = 0      // 강수량 mm/h (비·눈 모두)
 }
 
 /// 지금 잎새가 어떤 모습이어야 하는지 (1초마다 다시 계산)
@@ -309,19 +317,9 @@ struct Scene: Equatable {
     var snowCover = false       // 테두리에 눈이 쌓여 있는지
     var holiday: Holiday?
     var duskProgress: CGFloat = 0   // 해 질 녘이 얼마나 지났는지 (0~1, 해가 그만큼 가라앉는다)
-    var wind: Double = 0            // 풍속 km/h
-    var windSide: CGFloat = 1       // 바람이 화면에서 부는 쪽: 오른쪽(동쪽으로) 1, 왼쪽 -1
-    var precip: Double = 0          // 강수량 mm/h
 
-    /// 바람 세기: 0 잔잔 (12 km/h 미만), 1 산들 (30 미만), 2 강풍
-    var windLevel: Int { wind < 12 ? 0 : wind < 30 ? 1 : 2 }
-    /// 비·눈 세기: 0 약하게 (1 mm/h 미만), 1 보통 (4 미만), 2 많이
-    var precipLevel: Int { precip < 1 ? 0 : precip < 4 ? 1 : 2 }
-    /// 눈보라: 눈이 오는데 강풍
-    var blizzard: Bool { sky == .snow && windLevel == 2 }
-
-    var rainy: Bool { sky == .rain || sky == .storm }
-    /// 해가 보이는 하늘 (날씨를 모르면 맑다고 본다): 별·노을·선글라스·햇살은 이때만
+    var rainy: Bool { sky == .rain }
+    /// 해가 보이는 하늘 (날씨를 모르면 맑다고 본다): 별·노을·햇살은 이때만
     var sunny: Bool { sky == nil || sky == .clear }
 
 
@@ -350,10 +348,6 @@ struct Scene: Equatable {
         if let w = weather, now.timeIntervalSince(w.at) < 3 * 3600 {
             s.sky = w.sky
             s.hot = w.temp >= 28
-            s.wind = max(0, w.wind)
-            // 불어 가는 쪽의 동서 성분: 서풍(270°)이면 동쪽(화면 오른쪽)으로 분다. 남북풍이면 오른쪽으로 본다
-            s.windSide = -sin(w.windFrom * .pi / 180) < -0.2 ? -1 : 1
-            s.precip = max(0, w.precip)
             // 눈이 오거나, 겨울에 비 없이 3도 이하로 추우면 쌓여 있다 (비가 오거나 포근하면 녹는다)
             s.snowCover = w.sky == .snow || (s.season == .winter && !s.rainy && w.temp <= 3)
         } else {
@@ -419,7 +413,7 @@ final class WeatherService {
         guard let lat, let lon, var c = URLComponents(string: "https://api.open-meteo.com/v1/forecast") else { return }
         c.queryItems = [URLQueryItem(name: "latitude", value: String(format: "%.2f", lat)),
                         URLQueryItem(name: "longitude", value: String(format: "%.2f", lon)),
-                        URLQueryItem(name: "current", value: "temperature_2m,weather_code,precipitation,wind_speed_10m,wind_direction_10m"),
+                        URLQueryItem(name: "current", value: "temperature_2m,weather_code"),
                         URLQueryItem(name: "hourly", value: "precipitation,weather_code"),
                         URLQueryItem(name: "past_hours", value: "1"), URLQueryItem(name: "forecast_hours", value: "1"),
                         URLQueryItem(name: "models", value: "best_match,ecmwf_ifs025")]
@@ -435,18 +429,13 @@ final class WeatherService {
               let cur = json["current"] as? [String: Any],
               let code = (cur["weather_code"] as? NSNumber)?.intValue else { return nil }
         let temp = (cur["temperature_2m"] as? NSNumber)?.doubleValue ?? 15
-        let num = { (k: String) in (cur[k] as? NSNumber)?.doubleValue }
         var now = sky(code)
-        var precip = num("precipitation") ?? 0
         // '지금'이 맑음·흐림이어도 지난 1시간~이번 시간에 어느 모델이든 비·눈이 왔으면 내리는 중으로 본다
         if now == .clear || now == .cloudy, let wet = recentPrecip(json["hourly"] as? [String: Any]) {
             now = wet.code.map(sky) ?? .cloudy
             if now == .clear || now == .cloudy { now = temp <= 1 ? .snow : .rain }   // 코드가 없거나 맑음·흐림이면 기온으로
-            precip = max(precip, wet.mm)
         }
-        return WeatherNow(sky: now, temp: temp, at: at,
-                          wind: num("wind_speed_10m") ?? 0, windFrom: num("wind_direction_10m") ?? 270,
-                          precip: precip)
+        return WeatherNow(sky: now, temp: temp, at: at)
     }
 
     static let wetThreshold = 0.1   // mm/h. 이보다 적으면 비로 치지 않는다
@@ -473,7 +462,7 @@ final class WeatherService {
         case 2, 3: return .cloudy
         case 45, 48: return .cloudy          // 안개는 흐림으로 본다
         case 71...77, 85, 86: return .snow
-        case 95...99: return .storm
+        case 95...99: return .rain           // 뇌우도 비로 본다
         case 51...67, 80...82: return .rain
         default: return .cloudy
         }
@@ -483,7 +472,7 @@ final class WeatherService {
 
     /// 메뉴에서 바로 고르는 지역 (검색 없이 좌표로 정한다)
     static let presets: [Place] = [
-        ("서울", 37.5665, 126.9780), ("인천", 37.4563, 126.7052), ("수원", 37.2636, 127.0286),
+        ("서울 강남", 37.5172, 127.0473), ("인천", 37.4563, 126.7052), ("수원", 37.2636, 127.0286),
         ("성남·판교", 37.3948, 127.1112), ("고양·일산", 37.6584, 126.8320), ("용인", 37.2411, 127.1776),
         ("춘천", 37.8813, 127.7298), ("강릉", 37.7519, 128.8761), ("청주", 36.6424, 127.4890),
         ("세종", 36.4800, 127.2890), ("대전", 36.3504, 127.3845), ("전주", 35.8242, 127.1480),
@@ -572,6 +561,7 @@ struct SavedState {
         static let stretchOn = "leaf.stretchOn", waterOn = "leaf.waterOn", lastGreetDay = "leaf.lastGreetDay"
         static let chimeOn = "leaf.chimeOn"
         static let growth = "leaf.growth", garden = "leaf.garden", unlocked = "leaf.unlocked", freePick = "leaf.freePick"
+        static let kept = "leaf.kept"
     }
 
     /// 지금 키우지 않는 식물들의 기록 (종류별)
@@ -596,6 +586,15 @@ struct SavedState {
 
     static func saveGarden(_ garden: [String: Growth]) {
         if let data = try? JSONEncoder().encode(garden) { UserDefaults.standard.set(data, forKey: Key.garden) }
+    }
+
+    /// 도감 꽃을 화분에 꺼내 둔 동안 보관하는 원래 식물
+    static func loadKept() -> Growth? {
+        UserDefaults.standard.data(forKey: Key.kept).flatMap { try? JSONDecoder().decode(Growth.self, from: $0) }
+    }
+    static func saveKept(_ g: Growth?) {
+        if let g, let data = try? JSONEncoder().encode(g) { UserDefaults.standard.set(data, forKey: Key.kept) }
+        else { UserDefaults.standard.removeObject(forKey: Key.kept) }
     }
 
     static func load() -> SavedState? {
@@ -646,15 +645,13 @@ struct SavedState {
 
 /// 키울 수 있는 식물. 종류마다 목마른 속도, 꽃·열매가 열리는 때, 좋아하는 날씨가 다르다
 enum Species: String, CaseIterable, Codable {
-    case sprout, cactus, sunflower, tomato, pine, cherry
+    case sprout, cactus, sunflower, cherry
 
     var title: String {
         switch self {
         case .sprout: return "새싹"
         case .cactus: return "선인장"
         case .sunflower: return "해바라기"
-        case .tomato: return "방울토마토"
-        case .pine: return "소나무 분재"
         case .cherry: return "벚나무 분재"
         }
     }
@@ -663,19 +660,15 @@ enum Species: String, CaseIterable, Codable {
         case .sprout: return "🌱"
         case .cactus: return "🌵"
         case .sunflower: return "🌻"
-        case .tomato: return "🍅"
-        case .pine: return "🌲"
         case .cherry: return "🌸"
         }
     }
     /// 한 줄 소개 (새 화분을 고를 때)
     var intro: String {
         switch self {
-        case .sprout: return "무난하게 잘 자라요"
+        case .sprout: return "다 자라면 무슨 꽃이 필지 몰라요"
         case .cactus: return "물은 가끔이면 돼요. 비는 별로예요"
         case .sunflower: return "햇빛(집중)을 좋아해요"
-        case .tomato: return "물을 자주 마셔요. 열매를 딸 수 있어요"
-        case .pine: return "천천히 자라고 사계절 푸르러요"
         case .cherry: return "4월에 분홍 꽃이 흐드러져요"
         }
     }
@@ -685,8 +678,6 @@ enum Species: String, CaseIterable, Codable {
         case .sprout: return 1
         case .cactus: return 0.25
         case .sunflower: return 1.1
-        case .tomato: return 1.4
-        case .pine: return 0.5
         case .cherry: return 0.8
         }
     }
@@ -696,20 +687,16 @@ enum Species: String, CaseIterable, Codable {
         case .sprout: return 0.4
         case .cactus: return 0.75
         case .sunflower: return 0.35
-        case .tomato: return 0.25
-        case .pine: return 0.5
         case .cherry: return 0.4
         }
     }
-    var bloomLeaves: Int { self == .tomato ? 4 : 5 }
+    var bloomLeaves: Int { 5 }
     /// 꽃이 피는 연속 물 주기
     var bloomStreak: Int {
         switch self {
-        case .sprout: return 10
+        case .sprout: return 10     // 진화한 새싹의 열매 시기에만 쓴다 (꽃봉오리는 sproutGrow)
         case .cactus: return 14
         case .sunflower: return 8
-        case .tomato: return 5
-        case .pine: return 14
         case .cherry: return 10
         }
     }
@@ -718,27 +705,23 @@ enum Species: String, CaseIterable, Codable {
         switch self {
         case .sprout, .sunflower: return 14
         case .cactus: return 20
-        case .tomato: return 7
-        case .pine: return 21
         case .cherry: return 15
         }
     }
     var maxFruit: Int {
         switch self {
-        case .tomato, .cherry: return 3
-        case .cactus, .pine: return 2
+        case .cherry: return 3
+        case .cactus: return 2
         case .sprout, .sunflower: return 1
         }
     }
     /// 분재: 굵은 줄기에 구름 모양 잎뭉치가 붙는다
-    var isBonsai: Bool { self == .pine || self == .cherry }
+    var isBonsai: Bool { self == .cherry }
     var fruitName: String {
         switch self {
         case .sprout: return "씨앗 꼬투리"
         case .cactus: return "선인장 열매"
         case .sunflower: return "해바라기씨"
-        case .tomato: return "방울토마토"
-        case .pine: return "솔방울"
         case .cherry: return "버찌"
         }
     }
@@ -753,6 +736,301 @@ enum Species: String, CaseIterable, Codable {
     var withObject: String { title + (Korean.hasBatchim(title) ? "을" : "를") }
     /// "새싹이에요", "해바라기예요"
     var isWord: String { title + (Korean.hasBatchim(title) ? "이에요" : "예요") }
+}
+
+// MARK: - 새싹 완성체 (도감)
+
+/// 새싹이 다 자라 꽃봉오리가 맺히면 '진화하기'로 무엇이 필지 정해진다. 도감에 이미 있는 꽃은 나오지 않는다
+enum Bloom: String, CaseIterable, Codable {
+    case daisy, tulip, cosmos, clover, dandelion, pansy
+    case forsythia, azalea, mossRose, babysBreath
+    case rose, lavender, hydrangea, morningGlory, lilyOfValley
+    case chrysanthemum, daffodil, balsam, forgetMeNot
+    case mugunghwa, camellia, strawberry
+    case lotus, peony, carnation, bleedingHeart, trumpetCreeper
+    case luckyClover, eveningPrimrose, rainbow
+    case edelweiss
+    // 히든: 뽑기에는 나오지 않고, 진화하는 순간 조건이 맞으면 핀다
+    case ghost, bud, poinsettia, ivy, golden
+
+    enum Rarity: Int, CaseIterable {
+        case common, uncommon, rare, legend, hidden
+        var label: String { ["흔함", "드묾", "희귀", "전설", "히든"][rawValue] }
+        /// 등급 안 한 종의 뽑기 무게 (히든은 뽑기에 없다)
+        var weight: Double { [8, 6.4, 5, 5.0 / 3, 0][rawValue] }
+    }
+
+    /// 진화 연출에 쓰는 꽃의 대표 빛깔 (희귀 꽃은 꽃잎이 이 빛깔로 터진다)
+    var tint: NSColor {
+        func c(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> NSColor { NSColor(calibratedRed: r, green: g, blue: b, alpha: 1) }
+        switch self {
+        case .mugunghwa: return c(0.86, 0.46, 0.78)
+        case .camellia: return c(0.9, 0.2, 0.24)
+        case .strawberry: return c(0.94, 0.28, 0.32)
+        case .lotus: return c(0.98, 0.6, 0.76)
+        case .peony: return c(0.96, 0.42, 0.62)
+        case .carnation: return c(0.96, 0.38, 0.48)
+        case .bleedingHeart: return c(0.96, 0.38, 0.6)
+        case .trumpetCreeper: return c(0.98, 0.5, 0.2)
+        default: return c(1, 0.82, 0.3)
+        }
+    }
+
+    /// 뽑기로 나오는 꽃 (도감 n/30)
+    static let normal = allCases.filter { $0.rarity != .hidden }
+    /// 조건으로만 피는 히든 꽃
+    static let hiddenCases = allCases.filter { $0.rarity == .hidden }
+
+    var title: String {
+        switch self {
+        case .daisy: return "데이지"
+        case .tulip: return "튤립"
+        case .cosmos: return "코스모스"
+        case .clover: return "클로버"
+        case .dandelion: return "민들레"
+        case .pansy: return "팬지"
+        case .forsythia: return "개나리"
+        case .azalea: return "진달래"
+        case .mossRose: return "채송화"
+        case .babysBreath: return "안개꽃"
+        case .rose: return "장미"
+        case .lavender: return "라벤더"
+        case .hydrangea: return "수국"
+        case .morningGlory: return "나팔꽃"
+        case .lilyOfValley: return "은방울꽃"
+        case .chrysanthemum: return "국화"
+        case .daffodil: return "수선화"
+        case .balsam: return "봉숭아"
+        case .forgetMeNot: return "물망초"
+        case .mugunghwa: return "무궁화"
+        case .camellia: return "동백"
+        case .strawberry: return "딸기"
+        case .lotus: return "연꽃"
+        case .peony: return "모란"
+        case .carnation: return "카네이션"
+        case .bleedingHeart: return "금낭화"
+        case .trumpetCreeper: return "능소화"
+        case .luckyClover: return "네잎클로버"
+        case .eveningPrimrose: return "달맞이꽃"
+        case .rainbow: return "무지개꽃"
+        case .edelweiss: return "에델바이스"
+        case .ghost: return "유령꽃"
+        case .bud: return "꽃봉오리"
+        case .poinsettia: return "포인세티아"
+        case .ivy: return "담쟁이 잎새"
+        case .golden: return "황금꽃"
+        }
+    }
+    /// 메뉴 글자에 붙이는 이모지 (도감 칸에는 진짜 그림을 쓴다)
+    var emoji: String {
+        switch self {
+        case .daisy, .dandelion, .forsythia, .daffodil, .eveningPrimrose: return "🌼"
+        case .tulip: return "🌷"
+        case .cosmos, .azalea, .peony, .bleedingHeart: return "🌸"
+        case .clover: return "☘️"
+        case .pansy, .chrysanthemum: return "🏵️"
+        case .mossRose, .balsam, .morningGlory, .mugunghwa, .camellia, .trumpetCreeper: return "🌺"
+        case .babysBreath, .lilyOfValley, .edelweiss: return "💮"
+        case .rose: return "🌹"
+        case .lavender, .forgetMeNot: return "🪻"
+        case .hydrangea, .carnation: return "💐"
+        case .strawberry: return "🍓"
+        case .lotus: return "🪷"
+        case .luckyClover: return "🍀"
+        case .rainbow: return "🌈"
+        case .ghost: return "👻"
+        case .bud: return "✨"
+        case .poinsettia: return "🎄"
+        case .ivy: return "🍃"
+        case .golden: return "🌟"
+        }
+    }
+    var rarity: Rarity {
+        switch self {
+        case .daisy, .tulip, .cosmos, .clover, .dandelion, .pansy, .forsythia, .azalea, .mossRose, .babysBreath: return .common
+        case .rose, .lavender, .hydrangea, .morningGlory, .lilyOfValley, .chrysanthemum, .daffodil, .balsam, .forgetMeNot: return .uncommon
+        case .mugunghwa, .camellia, .strawberry, .lotus, .peony, .carnation, .bleedingHeart, .trumpetCreeper: return .rare
+        case .luckyClover, .eveningPrimrose, .rainbow, .edelweiss: return .legend
+        case .ghost, .bud, .poinsettia, .ivy, .golden: return .hidden
+        }
+    }
+    /// 도감에 적는 특별한 점
+    var intro: String {
+        switch self {
+        case .daisy: return "맑은 날엔 꽃잎을 활짝 펴요"
+        case .tulip: return "빨강·노랑·분홍 중 한 빛깔로 펴요"
+        case .cosmos: return "가을엔 꽃이 하나 더 펴요"
+        case .clover: return "세 갈래 잎에 하얀 공 꽃"
+        case .dandelion: return "열매 대신 홀씨가 되고, 따면 후 날아가요"
+        case .pansy: return "꽃잎 무늬가 웃는 얼굴 같아요"
+        case .forsythia: return "가지마다 노란 꽃이 다닥다닥"
+        case .azalea: return "분홍 꽃잎 위로 꽃술이 길게 휘어요"
+        case .mossRose: return "해가 나면 열리고 흐리면 닫혀요"
+        case .babysBreath: return "작은 하얀 꽃이 구름처럼 모여요"
+        case .rose: return "생일·기념일엔 꽃이 하나 더 펴요"
+        case .lavender: return "집중하는 동안 향기가 피어올라요"
+        case .hydrangea: return "비 오는 날 빛깔이 짙어져요"
+        case .morningGlory: return "아침에 피고 오후엔 오므려요"
+        case .lilyOfValley: return "시각 알림 때 종이 흔들려요"
+        case .chrysanthemum: return "가는 꽃잎이 겹겹이 동그래요"
+        case .daffodil: return "고개를 살짝 숙인 나팔 꽃"
+        case .balsam: return "열매를 따면 씨앗이 톡 터져요"
+        case .forgetMeNot: return "아주 작은 파란 꽃이 모여 펴요"
+        case .mugunghwa: return "날마다 새 꽃으로 바뀌어요"
+        case .camellia: return "겨울에도, 눈 오는 날에도 펴요"
+        case .strawberry: return "하얀 꽃 뒤에 빨간 딸기가 열려요"
+        case .lotus: return "둥근 잎 위에 피고, 비 오면 물방울이 굴러요"
+        case .peony: return "꽃 중의 왕, 꽃잎이 겹겹이 커요"
+        case .carnation: return "주름진 꽃잎이 소복해요"
+        case .bleedingHeart: return "휘어진 꽃대에 주머니 꽃이 줄줄이, 하얀 속꽃잎이 이슬처럼"
+        case .trumpetCreeper: return "늘어진 덩굴에 주황 나팔꽃, 가끔 꽃이 통째로 툭 떨어져요"
+        case .luckyClover: return "잎이 네 장, 가끔 반짝여요"
+        case .eveningPrimrose: return "밤에만 피고 은은하게 빛나요"
+        case .rainbow: return "꽃잎마다 빛깔이 천천히 돌아요"
+        case .edelweiss: return "별 모양 솜털 꽃, 눈 오면 반짝여요"
+        case .ghost: return "새벽 2~5시에 진화하면 피어요. 투명하게 빛나요"
+        case .bud: return "진화를 미루고 사흘 지켜보면 도감에 들어와요. 반짝이는 봉오리 그대로"
+        case .poinsettia: return "12월에 진화하면 피어요"
+        case .ivy: return "벽돌담에 남은 마지막 잎새. 비바람에 흔들려도 떨어지지 않아요"
+        case .golden: return "도감 30종을 다 모으면 피어요"
+        }
+    }
+    /// 아직 못 만난 꽃의 힌트 (진화하는 때가 맞으면 잘 나오는 꽃은 그 때를 알려 준다. 히든은 수수께끼)
+    var hint: String {
+        switch self {
+        case .daisy: return "하얀 꽃잎이 해처럼 둘러요"
+        case .tulip: return "컵 모양 꽃"
+        case .cosmos: return "가을에 진화하면 만날지도"
+        case .clover: return "꽃보다 잎이 유명해요"
+        case .dandelion: return "바람에 날아가는 꽃"
+        case .pansy: return "얼굴이 있는 꽃"
+        case .forsythia: return "봄에 진화하면 만날지도"
+        case .azalea: return "봄 산을 물들이는 꽃"
+        case .mossRose: return "여름에 진화하면 만날지도"
+        case .babysBreath: return "꽃다발의 단골 손님"
+        case .rose: return "생일·기념일에 진화하면 만날지도"
+        case .lavender: return "집중을 마치고 진화하면 만날지도"
+        case .hydrangea: return "비 오는 날 진화하면 만날지도"
+        case .morningGlory: return "아침에 진화하면 만날지도"
+        case .lilyOfValley: return "작은 종이 줄지어 달려요"
+        case .chrysanthemum: return "가을에 진화하면 만날지도"
+        case .daffodil: return "아침에 진화하면 만날지도"
+        case .balsam: return "여름에 진화하면 만날지도"
+        case .forgetMeNot: return "월요일에 진화하면 만날지도"
+        case .mugunghwa: return "날마다 새로 피는 꽃"
+        case .camellia: return "겨울이나 눈 오는 날 진화하면 만날지도"
+        case .strawberry: return "꽃 다음이 더 맛있어요"
+        case .lotus: return "비 오는 날 진화하면 만날지도"
+        case .peony: return "5월에 진화하면 만날지도"
+        case .carnation: return "생일·기념일에 진화하면 만날지도"
+        case .bleedingHeart: return "주머니가 줄줄이 매달린 꽃"
+        case .trumpetCreeper: return "여름에 진화하면 만날지도"
+        case .luckyClover: return "행운을 찾으면 만날지도"
+        case .eveningPrimrose: return "밤에 진화하면 만날지도"
+        case .rainbow: return "모든 빛깔을 가진 꽃"
+        case .edelweiss: return "눈 오는 날 진화하면 만날지도"
+        case .ghost: return "모두가 잠든 시간"
+        case .bud: return "서두르지 않고 기다리면"
+        case .poinsettia: return "빨간 옷 손님이 오는 달"
+        case .ivy: return "마지막 잎새가 버텨 낸 뒤"
+        case .golden: return "도감을 가득 채우면"
+        }
+    }
+    var fruitName: String {
+        switch self {
+        case .strawberry: return "딸기"
+        case .dandelion: return "민들레 홀씨"
+        case .rose: return "장미 열매"
+        case .lotus: return "연밥"
+        case .golden: return "황금 씨앗"
+        default: return "씨앗 꼬투리"
+        }
+    }
+    var maxFruit: Int { self == .strawberry ? 3 : self == .bud ? 0 : 1 }
+    /// 잎 빛깔 (nil 이면 새싹과 같다)
+    var leafColor: NSColor? {
+        switch self {
+        case .camellia, .poinsettia: return NSColor(calibratedRed: 0.2, green: 0.45, blue: 0.27, alpha: 1)
+        case .lavender: return NSColor(calibratedRed: 0.52, green: 0.66, blue: 0.5, alpha: 1)
+        case .clover, .luckyClover: return NSColor(calibratedRed: 0.36, green: 0.7, blue: 0.34, alpha: 1)
+        case .edelweiss: return NSColor(calibratedRed: 0.66, green: 0.74, blue: 0.62, alpha: 1)
+        case .ghost: return NSColor(calibratedRed: 0.9, green: 0.92, blue: 0.95, alpha: 1)
+        case .golden: return NSColor(calibratedRed: 0.6, green: 0.72, blue: 0.3, alpha: 1)
+        default: return nil
+        }
+    }
+    /// 꽃이 위로 길게 올라가는지 (말풍선을 더 위에 띄운다)
+    var tall: Bool { [.lavender, .lilyOfValley, .forsythia, .babysBreath, .ghost].contains(self) }
+    /// "튤립이", "장미가"
+    var subject: String { title + (Korean.hasBatchim(title) ? "이" : "가") }
+
+    /// 진화하는 때에 맞는 꽃인지 (맞으면 3배 잘 나온다)
+    func favored(_ sc: Scene, focusJustDone: Bool, now: Date = Date()) -> Bool {
+        let cal = Calendar.current
+        switch self {
+        case .eveningPrimrose: return sc.part == .night
+        case .morningGlory, .daffodil: return sc.part == .morning
+        case .hydrangea, .lotus: return sc.sky == .rain
+        case .camellia: return sc.season == .winter || sc.sky == .snow
+        case .edelweiss: return sc.sky == .snow
+        case .cosmos, .chrysanthemum: return sc.season == .autumn
+        case .forsythia, .azalea: return sc.season == .spring
+        case .mossRose, .balsam, .trumpetCreeper: return sc.season == .summer
+        case .rose, .carnation: return sc.holiday != nil
+        case .peony: return cal.component(.month, from: now) == 5
+        case .forgetMeNot: return cal.component(.weekday, from: now) == 2   // 월요일
+        case .lavender: return focusJustDone
+        default: return false
+        }
+    }
+
+    /// 진화하는 순간 조건이 맞는 히든 꽃 (아직 못 만난 것만, 앞에 있는 것이 먼저). 꽃봉오리는 진화가 아니라 지켜본 날로 들어온다
+    static func hidden(now: Date, found: Set<String>, survived: Bool) -> Bloom? {
+        let cal = Calendar.current
+        let hour = cal.component(.hour, from: now)
+        let month = cal.component(.month, from: now)
+        let checks: [(Bloom, Bool)] = [
+            (.golden, normal.allSatisfy { found.contains($0.rawValue) }),
+            (.ivy, survived),
+            (.poinsettia, month == 12),
+            (.ghost, (2..<5).contains(hour)),
+        ]
+        return checks.first { $0.1 && !found.contains($0.0.rawValue) }?.0
+    }
+
+    /// 도감에 없는 꽃 가운데 무게대로 하나 (다 모았으면 모두 가운데). 히든은 뽑지 않는다. roll 은 0..<1
+    static func pick(found: Set<String>, favored: (Bloom) -> Bool, roll: Double = .random(in: 0..<1)) -> Bloom {
+        var pool = normal.filter { !found.contains($0.rawValue) }
+        if pool.isEmpty { pool = normal }
+        let weights = pool.map { $0.rarity.weight * (favored($0) ? 3 : 1) }
+        var left = roll * weights.reduce(0, +)
+        for (b, w) in zip(pool, weights) {
+            if left < w { return b }
+            left -= w
+        }
+        return pool[pool.count - 1]
+    }
+}
+
+/// 도감: 만난 꽃과 처음 만난 날 ("yyyy-MM-dd")
+enum Dex {
+    static let key = "leaf.dex"
+    static func load() -> [String: String] {
+        UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+    }
+    /// "12/30 · 히든 1/5"
+    static func countLine(_ found: [String: String]) -> String {
+        let n = Bloom.normal.filter { found[$0.rawValue] != nil }.count
+        let h = Bloom.hiddenCases.filter { found[$0.rawValue] != nil }.count
+        return "\(n)/\(Bloom.normal.count) · 히든 \(h)/\(Bloom.hiddenCases.count)"
+    }
+    static func add(_ b: Bloom, day: String) -> Bool {
+        var d = load()
+        guard d[b.rawValue] == nil else { return false }
+        d[b.rawValue] = day
+        UserDefaults.standard.set(d, forKey: key)
+        return true
+    }
 }
 
 enum Korean {
@@ -776,17 +1054,30 @@ struct Growth: Codable {
     var seeds = 0               // 딴 열매에서 받은 씨앗
     var harvests = 0
     var soggy: Double = 0       // 과습 (0~1). 하루쯤 지나면 마른다
-    var potSize = 0             // 분갈이 횟수 (0 작은 화분 … 2 큰 화분)
     var born: String?           // 심은 날
     var generation = 1          // 씨앗으로 이어 심은 세대
     var waterDay: String?       // 손으로 물 준 횟수를 세는 날
     var waterCount = 0
     var springYear = 0          // 봄 새순을 본 해
     var winterYear = 0          // 겨울잠 인사를 한 겨울 (12월이 속한 해)
-    var crampedDay: String?     // 화분이 좁다고 말한 날
     var name: String?           // 이름표에 적힌 이름 (식물마다 따로, 없으면 "잎새")
     var lockedSeason: String?   // 모습을 고정한 철 (Season.rawValue). 없으면 시계를 따라간다
     var potDesign: String?      // 고른 화분 디자인 (PotDesign.rawValue). 없으면 토분
+    var bloomKind: String?      // 새싹이 진화한 꽃 (Bloom.rawValue). 없으면 아직 새싹
+    var budDay: String?         // 꽃봉오리가 진화를 조른 날 (하루 한 번)
+    var budSince: String?       // 꽃봉오리가 맺힌 날 (진화하지 않고 사흘 지나면 히든 꽃봉오리)
+    var survived = false        // 새싹: 마지막 잎새까지 버텼다 (진화하면 히든 담쟁이 잎새)
+    var budDays = 0             // 새싹: 꽃봉오리까지 찬 칸 (5칸이면 꽃봉오리). 물 준 날 + 햇빛 4개. 날짜가 이어지지 않아도 쌓인다
+    var sunBoostDay: String?    // 새싹: 햇빛 4개로 꽃봉오리를 하루 앞당긴 날 (하루 한 번)
+
+    var bloom: Bloom? { bloomKind.flatMap(Bloom.init(rawValue:)) }
+    /// 새싹이 다 자라 진화를 기다리는 꽃봉오리
+    var isBud: Bool { species == .sprout && flower && bloom == nil }
+    /// 화면에 쓰는 이름: 진화한 새싹은 그 꽃 이름
+    var title: String { bloom?.title ?? species.title }
+    var emoji: String { bloom?.emoji ?? species.emoji }
+    var fruitName: String { bloom?.fruitName ?? species.fruitName }
+    var maxFruit: Int { bloom?.maxFruit ?? species.maxFruit }
 
     var pot: PotDesign {
         get { potDesign.flatMap(PotDesign.init(rawValue:)) ?? .clay }
@@ -809,7 +1100,7 @@ struct Growth: Codable {
 
     enum Change: Equatable {
         case newLeaf, bloomed, lostFlower, lostLeaf, lastLeaf
-        case fruited, lostFruit, soggy, overwatered, cramped, spring, winterRest
+        case fruited, lostFruit, soggy, overwatered, spring, winterRest, budSun
     }
 
     init(species: Species = .sprout, born: String? = nil) {
@@ -819,7 +1110,7 @@ struct Growth: Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        // 없어진 종(단풍·매화 분재 등)으로 저장된 기록은 새싹으로 읽어 나머지 기록을 살린다
+        // 없어진 종(단풍·매화·소나무 분재, 방울토마토 등)으로 저장된 기록은 새싹으로 읽어 나머지 기록을 살린다
         species = (try? c.decodeIfPresent(String.self, forKey: .species)).flatMap { $0.flatMap(Species.init(rawValue:)) } ?? .sprout
         leaves = try c.decodeIfPresent(Int.self, forKey: .leaves) ?? 3
         flower = try c.decodeIfPresent(Bool.self, forKey: .flower) ?? false
@@ -831,30 +1122,32 @@ struct Growth: Codable {
         seeds = try c.decodeIfPresent(Int.self, forKey: .seeds) ?? 0
         harvests = try c.decodeIfPresent(Int.self, forKey: .harvests) ?? 0
         soggy = try c.decodeIfPresent(Double.self, forKey: .soggy) ?? 0
-        potSize = try c.decodeIfPresent(Int.self, forKey: .potSize) ?? 0
         born = try c.decodeIfPresent(String.self, forKey: .born)
         generation = try c.decodeIfPresent(Int.self, forKey: .generation) ?? 1
         waterDay = try c.decodeIfPresent(String.self, forKey: .waterDay)
         waterCount = try c.decodeIfPresent(Int.self, forKey: .waterCount) ?? 0
         springYear = try c.decodeIfPresent(Int.self, forKey: .springYear) ?? 0
         winterYear = try c.decodeIfPresent(Int.self, forKey: .winterYear) ?? 0
-        crampedDay = try c.decodeIfPresent(String.self, forKey: .crampedDay)
         name = try c.decodeIfPresent(String.self, forKey: .name)
         lockedSeason = try c.decodeIfPresent(String.self, forKey: .lockedSeason)
         potDesign = try c.decodeIfPresent(String.self, forKey: .potDesign)
+        bloomKind = try c.decodeIfPresent(String.self, forKey: .bloomKind)
+        budDay = try c.decodeIfPresent(String.self, forKey: .budDay)
+        budSince = try c.decodeIfPresent(String.self, forKey: .budSince)
+        budDays = try c.decodeIfPresent(Int.self, forKey: .budDays) ?? 0
+        survived = try c.decodeIfPresent(Bool.self, forKey: .survived) ?? false
+        sunBoostDay = try c.decodeIfPresent(String.self, forKey: .sunBoostDay)
+        if let raw = try? c.decodeIfPresent(String.self, forKey: .species), Species(rawValue: raw) == nil {
+            // 없어진 종(방울토마토·소나무 분재 등)이던 화분은 새 새싹으로 다시 시작한다. 씨앗·이름·화분·연속 기록은 그대로
+            leaves = 3; flower = false; fruit = 0; sun = 0; harvests = 0; soggy = 0
+            bloomKind = nil; budDay = nil; budSince = nil; budDays = 0; survived = false; sunBoostDay = nil; lockedSeason = nil
+        }
     }
 
     /// "yyyy-MM-dd" → (해, 달)
     static func yearMonth(_ day: String) -> (Int, Int) {
         let p = day.split(separator: "-").compactMap { Int($0) }
         return p.count >= 2 ? (p[0], p[1]) : (0, 0)
-    }
-
-    /// 화분이 좁다: 하루 한 번만 말한다
-    mutating func crampedNote(_ today: String) -> Change? {
-        guard crampedDay != today else { return nil }
-        crampedDay = today
-        return .cramped
     }
 
     /// 물을 줬을 때 (손으로든 비로든). 하루에 한 번만 자란다
@@ -864,6 +1157,7 @@ struct Growth: Codable {
         streak = lastWaterDay == yesterday ? streak + 1 : 1
         lastWaterDay = today
         if born == nil { born = today }
+        if species == .sprout, bloom == nil { return sproutGrow(today: today) }
         let (year, month) = Growth.yearMonth(today)
         // 봄: 해마다 3~5월 첫 물에 새순이 돋는다
         if (3...5).contains(month), springYear < year {
@@ -872,7 +1166,7 @@ struct Growth: Codable {
             return .spring
         }
         let winter = month == 12 || month == 1 || month == 2
-        let change = grow(today: today, winter: winter)
+        let change = grow(winter: winter)
         // 겨울: 천천히 자란다고 한 번 알린다 (그날 다른 변화가 없을 때)
         let winterOf = month == 12 ? year : year - 1
         if winter, winterYear < winterOf, change == nil {
@@ -891,20 +1185,32 @@ struct Growth: Codable {
     /// 열매가 열리기 시작하는 연속 물 주기: 대마다 이틀씩 앞당겨진다 (꽃보다는 뒤)
     var fruitAt: Int { max(bloomAt + 1, species.fruitStreak - boost * 2) }
 
-    private mutating func grow(today: String, winter: Bool) -> Change? {
+    private mutating func grow(winter: Bool) -> Change? {
         if soggy >= 1 { return nil }                                       // 과습: 뿌리가 숨 막혀 자라지 않는다
         if leaves < 3 { leaves += 1; return .newLeaf }                     // 진 잎은 물 준 날마다 하나씩 회복
         if streak % leafEvery(winter: winter) == 0, leaves < 5 { leaves += 1; return .newLeaf }   // 사흘(겨울엔 닷새) 연속마다 새 잎
-        if leaves >= species.bloomLeaves, streak >= bloomAt, !flower {
-            guard potSize >= 1 else { return crampedNote(today) }        // 꽃은 분갈이한 뒤에
-            flower = true; return .bloomed
-        }
-        if flower, streak >= fruitAt, fruit < species.maxFruit, streak % 2 == 0 {
-            guard potSize >= 2 else { return crampedNote(today) }        // 열매는 한 번 더 분갈이한 뒤에
-            fruit += 1; return .fruited
-        }
+        if leaves >= species.bloomLeaves, streak >= bloomAt, !flower { flower = true; return .bloomed }
+        if flower, !isBud, streak >= fruitAt, fruit < maxFruit, streak % 2 == 0 { fruit += 1; return .fruited }   // 새싹은 진화한 뒤에 열린다
         return nil
     }
+
+    /// 새싹: 물 준 날로 자란다. 2·4일째 새 잎, 5일째 꽃봉오리 → 진화.
+    /// 물 준 날은 거르거나 주가 바뀌어도 이어 센다. 부지런히 주면 그만큼 도감이 빨리 찬다
+    private mutating func sproutGrow(today: String) -> Change? {
+        budDays = min(budDays + 1, 5)
+        if soggy >= 1 { return nil }                                       // 과습이면 그날은 자라지 않는다
+        return sproutStep(today: today)
+    }
+
+    /// 새싹이 한 칸 찼을 때: 5칸이면 꽃봉오리, 2·4칸째(잎이 모자라면 바로) 새 잎
+    private mutating func sproutStep(today: String) -> Change? {
+        if budDays >= 5, !flower { leaves = max(leaves, 5); flower = true; budSince = today; return .bloomed }
+        if leaves < 3 || (leaves < 5 && budDays % 2 == 0) { leaves += 1; return .newLeaf }
+        return nil
+    }
+
+    /// 새싹이 오늘 햇빛으로 꽃봉오리를 앞당길 수 있는지 (하루 한 번)
+    func canSunBoost(today: String) -> Bool { species == .sprout && bloom == nil && !flower && sunBoostDay != today }
 
     /// 손으로 물을 줬을 때 (비는 해당 없음). 목마르지 않은데 하루에 또 주면 과습이 쌓인다
     mutating func handWatered(today: String, thirsty: Bool) -> Change? {
@@ -921,36 +1227,30 @@ struct Growth: Codable {
     /// 과습은 18시간이면 다 마른다
     mutating func dryOut(_ dt: TimeInterval) { soggy = max(0, soggy - dt / (18 * 3600)) }
 
-    /// 집중 25분을 마치면 햇빛을 받는다. 4번마다 새 잎, 잎이 다 자랐으면 꽃
-    mutating func sunned() -> Change? {
+    /// 집중 25분마다 햇빛을 하나 받는다. 4개마다 새 잎, 잎이 다 자랐으면 꽃.
+    /// 진화 전 새싹은 4개마다 꽃봉오리까지 한 칸 (물 하루치). 하루 한 번만 앞당기고, 그 뒤 햇빛은 키만 키운다
+    mutating func sunned(today: String) -> Change? {
         sun += 1
         guard sun % 4 == 0 else { return nil }
+        if species == .sprout, bloom == nil {
+            guard canSunBoost(today: today) else { return nil }
+            sunBoostDay = today
+            budDays = min(budDays + 1, 5)
+            return sproutStep(today: today) ?? .budSun
+        }
         if leaves < 5 { leaves += 1; return .newLeaf }
-        if !flower, potSize >= 1 { flower = true; return .bloomed }
+        if !flower, species != .sprout { flower = true; return .bloomed }   // 새싹 꽃봉오리는 물로만
         return nil
     }
 
     /// 햇빛을 받은 만큼 모양이 달라진다: -0.4 작고 통통 … 0 보통 … 1 키다리.
-    /// 하루 평균 집중 0.25번이 보통이고, 0.75번 넘으면 키다리. 심은 지 1주일 동안은 서서히 드러난다
+    /// 하루 평균 햇빛 0.25개(집중 25분 기준)가 보통이고, 0.75개 넘으면 키다리. 심은 지 1주일 동안은 서서히 드러난다
     func stature(today: String) -> CGFloat {
         guard let born, let b = Pet.dayFormat.date(from: born), let t = Pet.dayFormat.date(from: today) else { return 0 }
         let days = max(1, t.timeIntervalSince(b) / 86400 + 1)
         let perDay = Double(sun) / max(3, days)
         let shape = max(-0.4, min(1, (perDay - 0.25) / 0.5))
         return CGFloat(shape * min(1, days / 7))
-    }
-
-    /// 분갈이: 작은 화분 → 중간 → 큰 화분
-    mutating func repot() -> Bool {
-        guard potSize < 2 else { return false }
-        potSize += 1
-        crampedDay = nil
-        return true
-    }
-
-    /// 분갈이가 필요한지: 잎이 꽉 찼는데 화분이 작거나, 꽃이 폈는데 열매 맺을 자리가 없을 때
-    var needsRepot: Bool {
-        (potSize == 0 && leaves >= species.bloomLeaves) || (potSize == 1 && flower)
     }
 
     /// 열매를 모두 딴다. 열매마다 씨앗 하나
@@ -962,7 +1262,7 @@ struct Growth: Codable {
         return n
     }
 
-    /// 씨앗을 심어 다음 세대를 시작한다 (같은 종류, 작은 화분에서 새로)
+    /// 씨앗을 심어 다음 세대를 시작한다 (같은 종류, 같은 화분에서 새로)
     func sowed(today: String) -> Growth? {
         guard seeds > 0 else { return nil }
         var next = Growth(species: species, born: today)
@@ -981,20 +1281,18 @@ struct Growth: Codable {
         guard neglect >= Config.neglectPerLeaf else { return nil }
         neglect = 0
         if fruit > 0 { fruit -= 1; return .lostFruit }
-        if flower { flower = false; return .lostFlower }
+        if flower { flower = false; budSince = nil; return .lostFlower }
         guard leaves > 1 else { return nil }
         leaves -= 1
+        if leaves == 1, species == .sprout, bloom == nil { survived = true }
         return leaves == 1 ? .lastLeaf : .lostLeaf
     }
 }
 
 /// 식물을 그릴 때 함께 쓰는 자세·상태
 /// 화분 디자인 (식물마다 고른다). 모양·재질·무늬가 다르고, 크기와 흙 높이(y 58)·얼굴 자리는 같다.
-/// 분갈이 단계는 디자인과 따로: 중간 화분은 테두리 밑 굵은 띠, 큰 화분은 띠 + 받침 접시
 enum PotDesign: String, CaseIterable {
     case clay, jar, porcelain, bucket, mug, basket, crate, pedestal, rainbow
-
-    static let stageNames = ["작은 화분", "중간 화분", "큰 화분"]
 
     var name: String {
         switch self {
@@ -1155,10 +1453,10 @@ struct Particle {
 
     /// 글자 대신 떨어지는 방향을 따라 짧은 선으로 그리는 빗줄기
     static let rainStreak = "rain"
-    /// 끝이 말린 바람 줄기
-    static let windStreak = "wind"
-    /// 눈보라 눈송이: 동그란 눈에 바람 방향 꼬리
-    static let gustFlake = "gust"
+    /// 움직인 길이만큼 꼬리를 늘려 그리는 파티클: 빨라도 초당 30번이면 충분하다
+    static let tailed: Set<String> = [rainStreak]
+    /// 날씨·계절 파티클: 잎새 뒤 배경에 그리고, 창 가장자리에서는 스르르 흐려진다 (창 네모가 보이지 않게)
+    static let weather: Set<String> = tailed.union(["❄", "🌸"])
 }
 
 // MARK: - 뷰
@@ -1264,8 +1562,11 @@ final class Pet: NSObject {
     var chimeOn = true               // 시각 알림 (기본 켜짐, 간격은 look.chimeEvery)
     var lastChime: String?           // 마지막으로 알린 "yyyy-MM-dd HH:mm"
     var focusEnd: Date?              // 집중 모드 끝나는 시각
+    var focusStart: Date?            // 집중 모드 시작한 시각 (중간에 끝내도 채운 25분만큼 햇빛을 준다)
+    var focusDoneAt: Date?           // 마지막으로 집중을 마친 시각 (30분 안에 진화하면 라벤더가 잘 나온다)
+    var chimedAt: Date?              // 마지막 시각 알림 (은방울꽃 종이 흔들린다)
     var activeSince: Date?           // 쉬지 않고 쓰기 시작한 시각
-    var thirstNotified = false
+    var waterSince: Date?            // 물 마시기 알림: 화면 앞에 있기 시작한(또는 마지막으로 알린) 시각
     var nightNap = false             // 밤이라 스스로 잠든 상태
     var lastInteraction = Date()
     var isHidden = false
@@ -1278,6 +1579,19 @@ final class Pet: NSObject {
     var overtimeHourSaid = 0         // 야근 몇 시간째까지 말했는지
     var vacation = false             // 오늘이 휴가인지 (updateScene에서 매초 갱신)
     var restDay = false              // 오늘이 쉬는 날(휴가·주말)인지
+    /// 회사 알림을 쉬는지: 쉬는 날이거나 출근 모드를 껐을 때 (목마름·연속 기록은 restDay 만 본다)
+    var offDuty: Bool { restDay || !look.workOn }
+    /// 키 모양(stature)은 분·심은 날·햇빛 수가 바뀔 때만 다시 계산한다 (매 프레임 날짜 문자열을 쓰고 읽지 않도록)
+    var sakuraClusterCache: [String: CGImage] = [:]   // 벚꽃 송이 그림 (sakuraCluster)
+    private var statureMemo: (minute: Int, born: String?, sun: Int, value: CGFloat)?
+    func currentStature() -> CGFloat {
+        let now = clock()
+        let minute = Int(now.timeIntervalSinceReferenceDate / 60)
+        if let m = statureMemo, m.minute == minute, m.born == growth.born, m.sun == growth.sun { return m.value }
+        let v = growth.stature(today: dayString(now))
+        statureMemo = (minute, growth.born, growth.sun, v)
+        return v
+    }
     var idleSeconds: () -> TimeInterval = {
         CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
     }
@@ -1291,6 +1605,7 @@ final class Pet: NSObject {
     var revive: CGFloat = 0
     var reviveWilt: CGFloat = 0           // 되살아나기 직전의 마른 정도
     var garden = SavedState.loadGarden()
+    var kept = SavedState.loadKept()              // 도감 꽃을 꺼내 둔 동안 쉬고 있는 원래 식물 (nil 이면 꺼내 둔 꽃 없음)
     var unlocked = SavedState.loadUnlocked()      // 씨앗으로 연 식물
     var freePick = SavedState.loadFreePick()      // 씨앗 없이 식물을 열 수 있는 첫 한 번이 남았는지
     var plantTop = Config.plantHeight     // 식물 꼭대기 높이 (말풍선을 그 위에 띄운다)   // 지금 키우지 않는 식물들
@@ -1304,10 +1619,6 @@ final class Pet: NSObject {
     var weatherNow: WeatherNow?
     var scene = Scene()
     var lastSky: Sky?
-    var lastWindLevel = 0
-    var lastBlizzard = false
-    var lastPrecipLevel = 0
-    var windTimer: CGFloat = 0
     var pendingGift: Prop?                // 물 주기 연출이 끝나면 알려 줄 새 소품
     var antic: Antic?
     var anticLeft: CGFloat = 0
@@ -1323,6 +1634,9 @@ final class Pet: NSObject {
     var slackBadge: String?
     // 집중 뒤 햇빛 쬐기 연출, 터미널 실패 알림 뒤 시무룩
     var sunTime: CGFloat = 0
+    var evolveTime: CGFloat = 0      // 진화 연출이 남은 시간
+    var evolveSpan: CGFloat = 1.6    // 이번 진화 연출의 길이 (등급이 높을수록 길다)
+    var evolveBloom: Bloom?          // 이번 진화로 핀 꽃 (등급별 연출을 고른다)
     var failTimer: CGFloat = 0
     // 배터리·CPU
     var battery: (level: Int, onAC: Bool)?
@@ -1393,15 +1707,21 @@ final class Pet: NSObject {
         startFrames(Pet.fastFrame)
     }
 
-    // MARK: 프레임 속도: 보이는 동안은 초당 60번, 가려지면 쉰다
+    // MARK: 프레임 속도: 움직일 때는 초당 60번, 가만히 있으면 30번, 가려지면 쉰다
 
-    static let fastFrame: CGFloat = 1.0 / 60   // 보이는 동안은 늘 부드럽게
-    static let sleepFrame: CGFloat = 1.0 / 30  // 자는 중 (숨만 천천히 쉰다)
+    static let fastFrame: CGFloat = 1.0 / 60   // 움직이는 중: 끊겨 보이지 않게
+    static let calmFrame: CGFloat = 1.0 / 30   // 가만히 있거나 자는 중 (숨쉬기·눈 깜빡임·느린 눈송이만)
     static let offFrame: CGFloat = 0.5         // 숨겼거나 다른 창에 완전히 가려짐: 시간만 흐르게
+    /// 한 프레임에 2pt 넘게 움직이는 파티클(물방울·빠른 하트)은 30번이면 끊겨 보인다.
+    /// 빗줄기는 꼬리를 늘려 그려서 빼고 센다 (Particle.tailed)
+    static let fastParticleSpeed: CGFloat = 60
+    /// 빠르게 그릴 까닭이 사라져도 잠깐은 60번을 이어 간다 (30·60번을 자꾸 오가지 않게)
+    static let fastHold: CFTimeInterval = 0.6
 
     var frameTimer: Timer?
     var frameEvery: CGFloat = 0
     var lastFrameAt = CACurrentMediaTime()
+    var fastUntil: CFTimeInterval = 0
 
     func startFrames(_ every: CGFloat) {
         frameTimer?.invalidate()
@@ -1414,6 +1734,7 @@ final class Pet: NSObject {
 
     /// 움직임이 생기면 다음 프레임을 기다리지 않고 곧바로 빠르게
     func wakeFrames() {
+        fastUntil = max(fastUntil, CACurrentMediaTime() + Pet.fastHold)
         guard frameTimer != nil, frameEvery > Pet.fastFrame else { return }
         startFrames(Pet.fastFrame)
     }
@@ -1427,10 +1748,28 @@ final class Pet: NSObject {
         if abs(next - frameEvery) > 0.0001 { startFrames(next) }
     }
 
-    /// 지금 몇 초마다 다시 그리면 충분한지. 보이는 동안은 끊겨 보이지 않게 60번
+    /// 꼬리 달린 파티클이 초당 60번보다 한 프레임에 더 움직이는 시간 (60번이면 0, 30번이면 1/60초).
+    /// 이만큼 꼬리를 늘리면 30번으로 그려도 띄엄띄엄 끊긴 점이 아니라 이어진 줄기로 보인다
+    var blurTime: CGFloat { max(0, min(frameEvery, Pet.calmFrame) - Pet.fastFrame) }
+
+    /// 지금 몇 초마다 다시 그리면 충분한지. 움직이는 게 있으면 60번, 가만히 있으면 30번
     func frameInterval(visible: Bool) -> CGFloat {
         guard visible else { return Pet.offFrame }
-        return state == .sleeping && message == nil && particles.isEmpty ? Pet.sleepFrame : Pet.fastFrame
+        let now = CACurrentMediaTime()
+        if needsFastFrames() { fastUntil = now + Pet.fastHold }
+        return now < fastUntil ? Pet.fastFrame : Pet.calmFrame
+    }
+
+    /// 60번으로 그려야 하는 움직임: 동작 중, 말풍선, 마우스가 가까이 (쳐다보기·흐려지기), 튀어 오른 뒤 출렁임,
+    /// 되살아나기, 빠른 파티클. 숨쉬기·흔들림·눈 깜빡임·느린 눈송이·꽃잎·반짝임, 꼬리 달린 빗줄기는 30번으로 충분하다
+    func needsFastFrames(mouse: CGPoint = NSEvent.mouseLocation) -> Bool {
+        if state != .idle && state != .sleeping { return true }
+        if message != nil || revive > 0 || abs(squash) > 0.005 { return true }
+        // 창 위에 오면 배경·말풍선이 흐려진다: 들어오기 직전부터 빠르게 (멀리서 쳐다보는 눈동자는 30번으로 충분)
+        if window.frame.insetBy(dx: -40, dy: -40).contains(mouse) { return true }
+        if dodge > 0.005 || backFade > 0 || bubbleFade > 0 { return true }
+        let limit = Pet.fastParticleSpeed * Pet.fastParticleSpeed
+        return particles.contains { !Particle.tailed.contains($0.text) && $0.vel.x * $0.vel.x + $0.vel.y * $0.vel.y > limit }
     }
 
     // MARK: 화면 경계
@@ -1672,8 +2011,10 @@ final class Pet: NSObject {
         }
         if growth.fruit > 0, pendingMeeting == nil, state != .sleeping {
             let n = growth.harvest()
-            say("\(growth.species == .tomato ? "🍅" : "🧺") \(growth.species.fruitName) \(n)개 수확!\n씨앗 \(n)개를 받았어요", duration: 6)
+            say("\(growth.bloom == .strawberry ? "🍓" : "🧺") \(growth.fruitName) \(n)개 수확!\n씨앗 \(n)개를 받았어요", duration: 6)
             for _ in 0..<4 { spawnHeart() }
+            if growth.bloom == .dandelion { blowFluff() }
+            if growth.bloom == .balsam { popSeeds() }
             jump(height: 300)
             saveState()
             return
@@ -1704,11 +2045,10 @@ final class Pet: NSObject {
         messageTimer = 1
         nightNap = false
         if isHidden {
-            onHiddenAlert?(true)   // 발표·화면 공유 중이면 소리 없이 메뉴바로만 알린다
+            onHiddenAlert?(true)   // 발표·화면 공유 중이면 펫 대신 메뉴바로만 알린다
             return
         }
         if state != .airborne { origin.y = groundY; jump(height: 380) }
-        NSSound(named: "Glass")?.play()
     }
 
     /// 집중 모드·숨김 중에는 스스로 말을 걸지 않는다 (회의 알림만 예외)
@@ -1721,14 +2061,48 @@ final class Pet: NSObject {
 
     // MARK: 집중 모드
 
+    static let focusChoices = [25, 50, 75]
+    /// 알 수 없는 값이면 25분으로
+    static func focusStep(_ minutes: Int) -> Int { focusChoices.contains(minutes) ? minutes : 25 }
+
     func startFocus() {
-        focusEnd = clock().addingTimeInterval(Config.focusLength)
-        say("🎯 \(Int(Config.focusLength / 60))분 집중! 조용히 있을게요")
+        let m = Pet.focusStep(look.focusMinutes)
+        let now = clock()
+        focusStart = now
+        focusEnd = now.addingTimeInterval(TimeInterval(m * 60))
+        say("🎯 \(m)분 집중! 조용히 있을게요\n끝나면 ☀️ 햇빛 \(m / 25)개 받아요")
     }
 
+    /// 중간에 끝내기: 다 채운 25분만큼은 햇빛을 준다
     func stopFocus() {
+        let units = focusStart.map { Int(clock().timeIntervalSince($0) / Config.focusUnit) } ?? 0
         focusEnd = nil
-        say("집중 끝~ 수고했어요")
+        focusStart = nil
+        if units > 0 { giveSun(units, done: false) } else { say("집중 끝~ 수고했어요") }
+    }
+
+    /// 집중 25분마다 햇빛 하나. 여러 개면 그중 큰 변화(꽃 > 새 잎)를 말하고, 쉬는 시간은 25분마다 5분
+    func giveSun(_ units: Int, done: Bool) {
+        sunTime = Config.sunDuration
+        focusDoneAt = clock()
+        var best: Growth.Change?
+        let today = dayString(clock())
+        for _ in 0..<units {
+            if let c = growth.sunned(today: today), best != .bloomed { best = c }
+        }
+        let got = units > 1 ? "햇빛 \(units)개" : "햇빛"
+        let rest = "\n\(units * 5)분 쉬었다 해요"
+        switch best {
+        case .newLeaf?:
+            let ahead = growth.species == .sprout && growth.bloom == nil ? "\n꽃봉오리까지 \(growth.budDays)/5" : ""
+            say("☀️ \(got) 듬뿍! 새 잎이 났어요" + ahead + rest, duration: 10); for _ in 0..<4 { spawnHeart() }
+        case .budSun?: say("☀️ \(got) 듬뿍! 꽃봉오리가 하루 당겨졌어요\n꽃봉오리까지 \(growth.budDays)/5" + rest, duration: 10); for _ in 0..<4 { spawnHeart() }
+        case .bloomed?: say("☀️ \(got) 듬뿍! " + (growth.isBud ? "꽃봉오리가 맺혔어요 ✨" : "꽃이 피었어요 🌸") + rest, duration: 10); for _ in 0..<5 { spawnHeart() }
+        default: say("🎯 집중 끝! \(got) 받았어요 ☀️ \(growth.sun % 4)/4" + rest, duration: 10)
+        }
+        if done {
+            if state == .idle { jump(height: 300) }
+        }
     }
 
     var focusMinutesLeft: Int? {
@@ -1777,7 +2151,6 @@ final class Pet: NSObject {
             window.orderFrontRegardless()
             wakeFrames()
             onHiddenAlert?(false)
-            if pendingMeeting != nil { NSSound(named: "Glass")?.play() }
         }
     }
 
@@ -1790,11 +2163,23 @@ final class Pet: NSObject {
     }()
 
     func dayString(_ d: Date) -> String { Pet.dayFormat.string(from: d) }
+    /// "yyyy-MM-dd" 두 날 사이의 날 수
+    static func daysBetween(_ a: String, _ b: String) -> Int {
+        guard let x = dayFormat.date(from: a), let y = dayFormat.date(from: b) else { return 0 }
+        return Calendar.current.dateComponents([.day], from: x, to: y).day ?? 0
+    }
 
     static let chimeChoices = [10, 15, 30, 60]
     /// 알 수 없는 값이면 30분으로
     static func chimeStep(_ every: Int) -> Int { chimeChoices.contains(every) ? every : 30 }
     static func chimeLabel(_ every: Int) -> String { every == 60 ? "1시간" : "\(every)분" }
+
+    static let waterChoices = [60, 90, 120]
+    /// 알 수 없는 값이면 1시간으로
+    static func waterStep(_ every: Int) -> Int { waterChoices.contains(every) ? every : 60 }
+    static func waterLabel(_ every: Int) -> String {
+        every % 60 == 0 ? "\(every / 60)시간" : every > 60 ? "\(every / 60)시간 \(every % 60)분" : "\(every)분"
+    }
 
     /// 24시간제: 14시 30분 → "14시 30분", 0시 → "0시"
     /// 말로 읽는 시각: "오후 3시", "오전 9시 30분", "낮 12시", "밤 12시"
@@ -1841,15 +2226,10 @@ final class Pet: NSObject {
 
         // 집중 모드 끝
         if let end = focusEnd, now >= end {
+            let units = focusStart.map { Int((end.timeIntervalSince($0) / Config.focusUnit).rounded()) } ?? 1
             focusEnd = nil
-            sunTime = Config.sunDuration
-            switch growth.sunned() {
-            case .newLeaf?: say("☀️ 햇빛 듬뿍! 새 잎이 났어요\n5분 쉬었다 해요", duration: 10); for _ in 0..<4 { spawnHeart() }
-            case .bloomed?: say("☀️ 햇빛 듬뿍! 꽃이 피었어요 🌸\n5분 쉬었다 해요", duration: 10); for _ in 0..<5 { spawnHeart() }
-            default: say("🎯 집중 끝! 햇빛 받았어요 ☀️ \(growth.sun % 4)/4\n5분 쉬었다 해요", duration: 10)
-            }
-            if !isHidden { NSSound(named: "Hero")?.play() }
-            if state == .idle { jump(height: 300) }
+            focusStart = nil
+            giveSun(max(1, units), done: true)
         }
 
         // 발표·화면 공유·전체화면이면 숨고, 끝나면 돌아온다
@@ -1871,20 +2251,9 @@ final class Pet: NSObject {
             activeSince = nil
         } else if activeSince == nil {
             activeSince = now
-        } else if let since = activeSince, now.timeIntervalSince(since) >= Config.stretchAfter, stretchOn, canChat, !restDay {
+        } else if let since = activeSince, now.timeIntervalSince(since) >= Config.stretchAfter, stretchOn, canChat, !offDuty {
             say("🧘 1시간 넘게 일했어요\n스트레칭 하자!", duration: 10)
             activeSince = now
-        }
-
-        // 분갈이: 화분이 좁으면 하루 한 번 알린다
-        if growth.needsRepot, canChat, !restDay, state != .sleeping, hour >= 10, hour < Config.nightStart {
-            applyGrowth(growth.crampedNote(dayString(now)))
-        }
-
-        // 물 마시기: 목마름이 차오르면 한 번만 같이 마시자고 한다
-        if waterOn, hunger > 0.75, !thirstNotified, canChat, !restDay {
-            thirstNotified = true
-            say("💧 목말라요…\n우리 같이 물 마실까요?", duration: 8)
         }
 
         // 시각 알림: 정한 간격(10·15·30·60분)마다 한 번씩. 조용해야 할 때는 그 회차를 건너뛴다
@@ -1894,13 +2263,14 @@ final class Pet: NSObject {
         if minute % Pet.chimeStep(look.chimeEvery) == 0, lastChime != slot {
             lastChime = slot
             let night = hour >= Config.nightStart || hour < Config.nightEnd
-            if chimeOn, canChat, !night, !restDay, state != .sleeping {
+            if chimeOn, canChat, !night, !offDuty, state != .sleeping {
                 say(Pet.chimeText(hour: hour, minute: minute), duration: 5)
+                chimedAt = now
             }
         }
 
         // 휴가 인사: 다녀오면 반기고, 휴가 전날 퇴근길엔 배웅한다
-        if let end = look.vacationEnd, today > end, look.vacationNote != "back:\(end)", !restDay, canChat, state != .sleeping, hour >= Config.nightEnd {
+        if let end = look.vacationEnd, today > end, look.vacationNote != "back:\(end)", !offDuty, canChat, state != .sleeping, hour >= Config.nightEnd {
             look.vacationNote = "back:\(end)"
             _ = look.dropPastVacation(today: today)
             look.save()
@@ -1914,20 +2284,20 @@ final class Pet: NSObject {
         for _ in 0..<7 where look.weekendOff && look.isWeekend(dayString(nextWork)) && !look.onVacation(dayString(nextWork)) {
             nextWork = cal.date(byAdding: .day, value: 1, to: nextWork) ?? nextWork
         }
-        let leavingTomorrow = !restDay && look.onVacation(dayString(nextWork))
-        let weekendTomorrow = !restDay && look.isRest(tomorrow)
+        let leavingTomorrow = !offDuty && look.onVacation(dayString(nextWork))
+        let weekendTomorrow = !offDuty && look.isRest(tomorrow)
 
         // 퇴근 10분 전: 하루 한 번, 그 10분 사이에만
         let leaveAt = look.offWork
         let nowMin = hour * 60 + minute
-        if nowMin >= leaveAt - 10, nowMin < leaveAt, leaveSoonDay != today, canChat, !restDay, state != .sleeping {
+        if nowMin >= leaveAt - 10, nowMin < leaveAt, leaveSoonDay != today, canChat, !offDuty, state != .sleeping {
             leaveSoonDay = today
             say("🎒 퇴근 10분 전이에요!\n슬슬 정리해요", duration: 8)
         }
 
         // 퇴근 인사: 하루 한 번 (휴가 중엔 쉬고, 휴가 전날엔 배웅)
         // 밤 시작 전까지, 늦게 퇴근하는 날도 적어도 1시간은 기다려 준다
-        if nowMin >= leaveAt, nowMin < max(Config.nightStart * 60, leaveAt + 60), lastGreetDay != today, canChat, !restDay {
+        if nowMin >= leaveAt, nowMin < max(Config.nightStart * 60, leaveAt + 60), lastGreetDay != today, canChat, !offDuty {
             lastGreetDay = today
             if leavingTomorrow, let end = look.vacationEnd {
                 look.vacationNote = "bye:\(end)"
@@ -1943,8 +2313,8 @@ final class Pet: NSObject {
         // 야근: 퇴근 30분이 지났는데 화면 앞에 있으면 피곤한 얼굴로 곁을 지킨다
         let yesterday = dayString(cal.date(byAdding: .day, value: -1, to: now) ?? now)
         let wasOvertime = overtime != nil
-        overtime = Pet.overtimeMinutes(nowMin: nowMin, offWork: leaveAt, workdayToday: !restDay,
-                                       workdayYesterday: !look.isRest(yesterday), idle: idleSeconds())
+        overtime = Pet.overtimeMinutes(nowMin: nowMin, offWork: leaveAt, workdayToday: !offDuty,
+                                       workdayYesterday: look.workOn && !look.isRest(yesterday), idle: idleSeconds())
         if let ot = overtime, state != .sleeping, canChat {
             let otDay = nowMin < leaveAt ? yesterday : today     // 자정을 넘긴 밤샘은 전날 야근으로 센다
             if overtimeDay != otDay {
@@ -1971,6 +2341,37 @@ final class Pet: NSObject {
                 say("☀️ 좋은 아침!")
             }
         }
+
+        // 히든 꽃봉오리: 진화하지 않고 꽃봉오리를 사흘 지켜보면 도감에 들어온다
+        if growth.isBud, let since = growth.budSince, Pet.daysBetween(since, today) >= 3, Dex.load()[Bloom.bud.rawValue] == nil,
+           canChat, message == nil, !night, state != .sleeping {
+            _ = Dex.add(.bud, day: today)
+            growth.budDay = today
+            saveState()
+            evolveBurst(.bud)
+            say("✨ 꽃봉오리를 사흘이나 지켜봐 줬네요!\n🔒 히든 꽃 '꽃봉오리'가 도감에 들어왔어요 · \(Dex.countLine(Dex.load()))", duration: 10)
+        }
+
+        // 꽃봉오리: 진화하자고 하루 한 번 조른다
+        if growth.isBud, growth.budDay != today, canChat, message == nil, !night, state != .sleeping {
+            growth.budDay = today
+            say("✨ 꽃봉오리가 터질 것 같아요!\n🪴 내 화분에서 진화할 수 있어요", duration: 8)
+        }
+
+        // 물 마시기: 화면 앞에 있는 동안 정한 간격(1시간·1시간 30분·2시간)마다. 20분 넘게 자리를 비우면 다시 센다
+        // (다른 알림이 먼저 말하도록 맨 끝에서 보고, 말풍선이 떠 있으면 사라진 뒤에 알린다)
+        if !waterOn || idleSeconds() >= Config.waterBreakIdle {
+            waterSince = nil
+        } else if waterSince == nil {
+            waterSince = now
+        } else if let since = waterSince, now.timeIntervalSince(since) >= TimeInterval(Pet.waterStep(look.waterEvery) * 60) {
+            if offDuty || night || state == .sleeping {
+                waterSince = now                 // 쉬는 날·밤·잘 때는 그 회차를 건너뛴다
+            } else if canChat, message == nil {
+                waterSince = now
+                say("🚰 물 마실 시간이에요\n한 잔 마시고 와요 💧", duration: 8)
+            }
+        }
     }
 
     /// 계절·시간·날씨·기념일을 다시 보고, 비·눈이 오기 시작하거나 기념일이면 한 번 말한다
@@ -1980,7 +2381,7 @@ final class Pet: NSObject {
         restDay = look.isRest(todayKey)
         scene = Scene.at(now, weather: weatherNow, birthday: look.birthday)
         if let sky = scene.sky, sky != lastSky {
-            let wasWet = lastSky == .rain || lastSky == .storm || lastSky == .snow
+            let wasWet = lastSky == .rain || lastSky == .snow
             lastSky = sky
             if look.decorOn, canChat, state != .sleeping, !wasWet {
                 if scene.rainy {
@@ -1989,24 +2390,6 @@ final class Pet: NSObject {
                 if sky == .snow { say("❄️ 밖에 눈이 와요!", duration: 6) }
             }
         }
-        // 바람이 세지거나, 비·눈이 많이 오기 시작하면 한 번 알린다
-        let windLevel = scene.windLevel
-        let wet = scene.rainy || scene.sky == .snow
-        let precipLevel = wet ? scene.precipLevel : 0
-        if look.decorOn, canChat, state != .sleeping {
-            if scene.blizzard, !lastBlizzard {
-                say("🌨 눈보라다! 으슬으슬…\n따뜻하게 입고 다녀요", duration: 8)
-            } else if scene.blizzard {
-                // 눈보라 중엔 다른 날씨 알림은 쉰다
-            } else if precipLevel == 2, lastPrecipLevel < 2 {
-                say(scene.sky == .snow ? "❄️ 눈이 펑펑 와요!\n길 미끄러우니 조심해요" : "🌧 비가 많이 와요!\n우산 꼭 챙겨요", duration: 7)
-            } else if windLevel == 2, lastWindLevel < 2 {
-                say("🌬 바람이 세요!\n꽉 버티고 있을게요", duration: 7)
-            }
-        }
-        lastWindLevel = windLevel
-        lastBlizzard = scene.blizzard
-        lastPrecipLevel = precipLevel
         let today = dayString(now)
         if let h = scene.holiday, look.decorOn, look.greetedDay != today, canChat, state != .sleeping {
             look.greetedDay = today
@@ -2058,55 +2441,31 @@ final class Pet: NSObject {
 
     /// 배경 파티클: 비·눈·봄 꽃잎·햇살 반짝임. 한 번에 한 가지만, 드문드문
     func ambientStep(_ dt: CGFloat) {
-        guard look.decorOn, !isHidden else { return }
-        windStep(dt)
+        guard look.decorOn, look.skyOn, !isHidden else { return }
         ambientTimer -= dt
         guard ambientTimer <= 0 else { return }
         let top = Config.windowSize.height - 10
-        let gust = CGFloat([0, 1, 2.2][scene.windLevel]) * scene.windSide   // 바람에 밀리는 정도
+        let w = Config.windowSize.width
         if scene.rainy {
-            // 강수량만큼 촘촘하고 굵게, 바람만큼 비스듬히
-            let level = scene.precipLevel
-            ambientTimer = [0.4, 0.14, 0.035][level]
-            let fall: CGFloat = [240, 270, 320][level]
-            let drift = gust * 60
+            // 비는 세기·바람 없이 늘 같은 모습으로, 창 전체에 곧게 내린다 (잎새 뒤로 지나가니 가운데도 비운다 할 것 없다).
+            // 다 같은 굵기·빠르기면 딱딱해 보여서 멀리 있는 빗줄기는 가늘고 흐리고 짧고 조금 느리게 (앞뒤 깊이감)
+            ambientTimer = 0.2
+            let depth = CGFloat.random(in: 0...1)   // 0 멀리 ~ 1 가까이
+            let fall: CGFloat = 230 * (0.8 + 0.2 * depth)
             let life = (top - gy) / fall
-            let side: CGFloat = Bool.random() ? 1 : -1
             particles.append(Particle(
-                pos: CGPoint(x: cx + side * .random(in: 56...120) - drift * life / 2, y: top),
-                vel: CGPoint(x: drift, y: -fall), life: life, maxLife: life,
-                text: Particle.rainStreak, color: Config.canColor.withAlphaComponent(0.75), size: [8, 11, 15][level]))
-            if scene.sky == .storm, Int.random(in: 0..<40) == 0 {
-                particles.append(Particle(pos: CGPoint(x: cx + .random(in: -100...100), y: top - 30),
-                                          vel: .zero, life: 0.35, maxLife: 0.35, text: "⚡", color: .black, size: 18))
-            }
-        } else if scene.blizzard {
-            // 눈보라: 바람 부는 쪽에서 거의 옆으로 몰아친다
-            ambientTimer = 0.035
-            let side = scene.windSide
-            let w = Config.windowSize.width
-            let vx = side * .random(in: 110...170)
-            let fromTop = Int.random(in: 0..<4) == 0
-            let start = fromTop ? CGPoint(x: .random(in: 0...w) - vx * 0.6, y: top)
-                                : CGPoint(x: side > 0 ? -8 : w + 8, y: gy + .random(in: 10...(top - gy)))
-            let life = (w + 40) / abs(vx)
-            particles.append(Particle(
-                pos: start, vel: CGPoint(x: vx, y: -.random(in: 25...60)), life: life, maxLife: life,
-                text: Particle.gustFlake, color: NSColor(calibratedRed: 0.62, green: 0.76, blue: 0.96, alpha: 1), size: .random(in: 2.2...3.6)))
+                pos: CGPoint(x: .random(in: 8...(w - 8)), y: top),
+                vel: CGPoint(x: 0, y: -fall), life: life, maxLife: life,
+                text: Particle.rainStreak, color: Config.canColor.withAlphaComponent(0.3 + 0.4 * depth),
+                size: 10 * (0.7 + 0.3 * depth)))
         } else if scene.sky == .snow || (scene.season == .winter && scene.sky == nil) {
-            ambientTimer = scene.sky == .snow ? [0.9, 0.45, 0.2][scene.precipLevel] : 1.8
+            // 눈도 세기 없이 한 가지: 눈 오는 날은 고르게, 날씨를 모르는 겨울엔 가끔 하나씩
+            ambientTimer = scene.sky == .snow ? 0.45 : 1.8
             let speed = CGFloat.random(in: 18...28)
-            let drift = gust * 16
             particles.append(Particle(
-                pos: CGPoint(x: cx + .random(in: -120...120) - drift * 4, y: top),
-                vel: CGPoint(x: .random(in: -6...6) + drift, y: -speed), life: (top - gy) / speed, maxLife: (top - gy) / speed,
+                pos: CGPoint(x: .random(in: 10...(w - 10)), y: top),
+                vel: CGPoint(x: .random(in: -6...6), y: -speed), life: (top - gy) / speed, maxLife: (top - gy) / speed,
                 text: "❄", color: NSColor(calibratedRed: 0.55, green: 0.72, blue: 0.95, alpha: 1), size: .random(in: 10...14)))
-        } else if scene.season == .spring, scene.part != .night {
-            ambientTimer = .random(in: 4...7)
-            particles.append(Particle(
-                pos: CGPoint(x: cx + .random(in: -130 ... -40), y: top),
-                vel: CGPoint(x: .random(in: 14...24) + gust * 12, y: -30), life: 8, maxLife: 8,
-                text: "🌸", color: .black, size: .random(in: 8...10)))
         } else if scene.sky == .clear, scene.part == .day || scene.part == .morning {
             ambientTimer = .random(in: 2.5...4.5)
             particles.append(Particle(
@@ -2118,26 +2477,6 @@ final class Pet: NSObject {
         }
     }
 
-    /// 바람이 불면 바람 줄기가 지나가고, 가을엔 낙엽이 하나씩 날아간다
-    func windStep(_ dt: CGFloat) {
-        let level = scene.windLevel
-        // 비·눈이 오면 비스듬히 내리는 것만으로 바람이 보이니 줄기는 그리지 않는다
-        guard level > 0, !scene.rainy, scene.sky != .snow else { return }
-        windTimer -= dt
-        guard windTimer <= 0 else { return }
-        windTimer = level == 2 ? .random(in: 0.9...1.6) : .random(in: 3...5)
-        let side = scene.windSide
-        let speed: CGFloat = level == 2 ? 170 : 110
-        let w = Config.windowSize.width
-        let fromX = side > 0 ? -10 : w + 10
-        let life = (w + 20) / speed
-        let leafy = scene.season == .autumn && Int.random(in: 0..<3) == 0
-        particles.append(Particle(
-            pos: CGPoint(x: fromX, y: gy + .random(in: leafy ? 30...120 : 168...250)),   // 바람 줄기는 잎새 위 하늘로
-            vel: CGPoint(x: side * speed * (leafy ? 0.7 : 1), y: leafy ? -8 : 0), life: life / (leafy ? 0.7 : 1), maxLife: life / (leafy ? 0.7 : 1),
-            text: leafy ? "🍂" : Particle.windStreak,
-            color: leafy ? .black : NSColor(calibratedRed: 0.6, green: 0.68, blue: 0.78, alpha: 0.6), size: leafy ? 11 : 26))
-    }
 
     /// 터미널(leaf 명령)·Claude Code 에서 온 알림. kind: say / done / fail
     func external(kind: String, text: String) {
@@ -2156,7 +2495,6 @@ final class Pet: NSObject {
             say(text.isEmpty ? "부르셨어요?" : text, duration: 6)
             if state == .idle { jump(height: 240) }
         }
-        if !isHidden, focusEnd == nil { NSSound(named: kind == "fail" ? "Basso" : "Pop")?.play() }
     }
 
     var slackLastSaid: Date?          // 슬랙 한마디를 너무 자주 하지 않게
@@ -2173,7 +2511,7 @@ final class Pet: NSObject {
         let grew = old == nil || (n ?? 0) > was
         guard grew, canChat, state == .idle || state == .walking else { return }
         let now = clock()
-        if !restDay, message == nil || message == pendingLink?.message,
+        if !offDuty, message == nil || message == pendingLink?.message,
            slackLastSaid.map({ now.timeIntervalSince($0) >= Pet.slackCooldown }) ?? true {
             slackLastSaid = now
             let head: String
@@ -2218,8 +2556,7 @@ final class Pet: NSObject {
 
     /// 비가 오면 빗물을 마신다: 목마름이 풀리고, 그날 물 준 것으로 친다 (연속 기록·성장·선물 그대로)
     func rainStep(_ dt: CGFloat) {
-        hunger = max(0, hunger - dt / 20 * CGFloat([1, 1.4, 2][scene.precipLevel]))   // 많이 올수록 빨리
-        thirstNotified = false
+        hunger = max(0, hunger - dt / 14)   // 비가 오는 동안 목마름이 풀린다
         let now = clock()
         guard growth.lastWaterDay != dayString(now), state != .drinking, revive == 0, message == nil else { return }
         let yesterday = look.streakYesterday(today: now, lastWater: growth.lastWaterDay)
@@ -2241,7 +2578,6 @@ final class Pet: NSObject {
         reviveLeaves = 1
         reviveChange = change
         say("살았다…!\n고마워요 🌱", duration: Config.reviveDuration + 1)
-        if !isHidden { NSSound(named: "Purr")?.play() }
     }
 
     func reviveStep(_ dt: CGFloat) {
@@ -2275,19 +2611,20 @@ final class Pet: NSObject {
     func applyGrowth(_ change: Growth.Change?) {
         switch change {
         case .newLeaf?: say("🌱 새 잎이 났어요!"); for _ in 0..<3 { spawnHeart() }
-        case .bloomed?: say("🌸 꽃이 피었어요!"); for _ in 0..<5 { spawnHeart() }
+        case .bloomed?: say(bloomedLine); for _ in 0..<5 { spawnHeart() }
         case .lostFlower?: dropLeaf(); if canChat { say("꽃이 졌어요… 물 주세요") }
         case .lostLeaf?: dropLeaf(); if canChat { say("잎이 떨어졌어요… 물 주세요") }
         case .lastLeaf?: dropLeaf(); if canChat { say("🍂 마지막 잎새예요…\n물 주세요") }
         case .fruited?:
-            say("\(growth.species == .tomato ? "🍅" : "🌰") \(growth.species.fruitName)가 열렸어요!\n눌러서 따 주세요", duration: 7)
+            let fruitName = growth.fruitName
+            say("\(growth.bloom == .strawberry ? "🍓" : "🌰") \(fruitName)\(Korean.hasBatchim(fruitName) ? "이" : "가") 열렸어요!\n눌러서 따 주세요", duration: 7)
             for _ in 0..<5 { spawnHeart() }
         case .lostFruit?: dropLeaf(); if canChat { say("열매가 떨어졌어요… 물 주세요") }
         case .soggy?: say("💧 물은 이제 충분해요!\n조금 쉬었다 주세요", duration: 7)
         case .overwatered?: say("😵 물이 너무 많아요…\n뿌리가 숨 막혀요. 하루만 쉬어요", duration: 8)
-        case .cramped?: if canChat { say("🪴 화분이 좁아요!\n메뉴에서 분갈이해 주세요", duration: 8) }
         case .spring?: say("🌱 봄이다!\n새순이 돋았어요", duration: 7); for _ in 0..<5 { spawnHeart() }
         case .winterRest?: say("❄️ 겨울엔 천천히 자랄게요\n그래도 물은 잊지 마요", duration: 8)
+        case .budSun?: break   // 햇빛에서만 생기고 giveSun 이 말한다
         case nil: break
         }
     }
@@ -2343,17 +2680,214 @@ final class Pet: NSObject {
         return true
     }
 
+    /// 도감 꽃을 화분에 꺼낸다: 다 핀 그 꽃으로 바꾸고, 키우던 식물은 쉬게 보관한다 (보관하는 동안은 자라지 않는다).
+    /// 꺼낸 꽃도 물을 주면 열매를 맺는 진짜 식물이고, 씨앗·연속 기록·이름·화분은 그대로 가져간다
+    func showBloom(_ b: Bloom) {
+        guard Dex.load()[b.rawValue] != nil, growth.bloom != b else { return }
+        let base = kept ?? growth
+        var g = Growth(species: .sprout, born: dayString(clock()))
+        g.bloomKind = b.rawValue
+        g.leaves = 5; g.flower = true
+        g.seeds = growth.seeds; g.harvests = growth.harvests
+        g.streak = growth.streak; g.lastWaterDay = growth.lastWaterDay; g.neglect = growth.neglect
+        g.name = base.name; g.potDesign = base.potDesign; g.lockedSeason = base.lockedSeason
+        if kept == nil { kept = growth; kept?.seeds = 0 }
+        growth = g
+        SavedState.saveKept(kept)
+        antic = nil
+        saveState()
+        say("🪴 \(b.emoji) \(b.title)\(Korean.hasBatchim(b.title) ? "을" : "를") 화분에 꺼냈어요!\n키우던 \(base.title)\(Korean.hasBatchim(base.title) ? "은" : "는") 쉬고 있어요", duration: 8)
+        for _ in 0..<5 { spawnHeart() }
+        jump(height: 320)
+    }
+
+    /// 꺼내 둔 꽃을 넣고 키우던 식물로 돌아간다. 씨앗과 연속 기록은 지금 화분 것을 이어받는다
+    @discardableResult func restoreKept(quiet: Bool = false) -> Bool {
+        guard var k = kept else { return false }
+        k.seeds += growth.seeds; k.harvests = max(k.harvests, growth.harvests)
+        k.streak = growth.streak; k.lastWaterDay = growth.lastWaterDay; k.neglect = growth.neglect
+        k.name = growth.name; k.potDesign = growth.potDesign; k.lockedSeason = growth.lockedSeason
+        growth = k
+        kept = nil
+        SavedState.saveKept(nil)
+        antic = nil
+        saveState()
+        if !quiet {
+            say("🌱 키우던 \(k.title)\(Korean.hasBatchim(k.title) ? "으로" : "로") 돌아왔어요!", duration: 6)
+            jump(height: 300)
+        }
+        return true
+    }
+
     func switchSpecies(_ s: Species) {
+        if kept != nil {   // 꺼내 둔 꽃은 넣고 키우던 식물에서 바꾼다
+            restoreKept(quiet: true)
+            if s == growth.species { say("\(s.emoji) \(s.withObject) 다시 키워요!", duration: 6); jump(height: 300); return }
+        }
         guard s != growth.species, isOpen(s) else { return }
         garden[growth.species.rawValue] = growth
         growth = garden.removeValue(forKey: s.rawValue) ?? Growth(species: s, born: dayString(clock()))
         SavedState.saveGarden(garden)
         hunger = min(hunger, 0.3)
-        thirstNotified = false
         antic = nil
         saveState()
         say("\(s.emoji) \(s.withObject) 키워요!\n\(s.intro)", duration: 7)
         jump(height: 320)
+    }
+
+    /// .bloomed 때 하는 말: 새싹은 꽃 대신 진화를 기다리는 꽃봉오리가 맺힌다
+    var bloomedLine: String {
+        growth.isBud ? "✨ 꽃봉오리가 맺혔어요!\n🪴 내 화분에서 진화할 수 있어요" : "🌸 꽃이 피었어요!"
+    }
+
+    /// 진화: 꽃봉오리에서 무슨 꽃이 필지 정한다 (도감에 없는 꽃만, 지금 때에 맞는 꽃은 3배)
+    @discardableResult func evolve() -> Bloom? {
+        guard growth.isBud else { return nil }
+        let found = Set(Dex.load().keys)
+        let focusJustDone = focusDoneAt.map { clock().timeIntervalSince($0) < 30 * 60 } ?? false
+        let sc = scene
+        let now = clock()
+        let secret = Bloom.hidden(now: now, found: found, survived: growth.survived)
+        let b = secret ?? Bloom.pick(found: found, favored: { $0.favored(sc, focusJustDone: focusJustDone, now: now) })
+        growth.bloomKind = b.rawValue
+        growth.survived = false
+        growth.fruit = max(growth.fruit, 1)   // 피면서 첫 열매(씨앗)가 함께 여문다: 주말엔 꽃을 보고 월요일에 새로 심는다
+        let isNew = Dex.add(b, day: dayString(clock()))
+        let countLine = Dex.countLine(Dex.load())
+        saveState()
+        sunTime = Config.sunDuration
+        evolveBurst(b)
+        jump(height: b.rarity == .legend || b.rarity == .hidden ? 420 : 360)
+        let badge = b.rarity == .legend ? "🌈 " : b.rarity == .rare ? "💎 " : ""
+        let tail = secret != nil ? "🔒 히든 꽃을 찾았어요! · 도감 \(countLine)"
+            : isNew ? "\(badge)\(b.rarity.label) · 도감 \(countLine)" : "\(badge)\(b.rarity.label) · 도감을 다 채웠어요!"
+        say("✨ 진화! \(b.emoji) \(b.subject) 피었어요!\n\(tail)\n\(b.fruitName)도 여물었어요 (눌러서 따요)", duration: b.rarity.rawValue >= Bloom.Rarity.legend.rawValue ? 12 : 10)
+        return b
+    }
+
+    /// 진화 순간 연출: 흔함·드묾은 금빛 꽃잎, 희귀는 그 꽃 빛깔로 더 많이 + 반짝이,
+    /// 전설은 무지개빛 꽃잎 두 겹과 빛무리, 히든은 꽃을 덮던 보랏빛 안개가 걷히며 금빛이 퍼진다
+    func evolveBurst(_ b: Bloom) {
+        evolveBloom = b
+        let from = CGPoint(x: cx, y: gy + Config.plantHeight)
+        func burst(_ n: Int, speed: CGFloat, life: CGFloat, text: String = "✦", size: CGFloat = 12, color: (Int) -> NSColor) {
+            for i in 0..<n {
+                let a = CGFloat(i) / CGFloat(n) * 2 * .pi + .random(in: -0.08...0.08)
+                particles.append(Particle(pos: from, vel: CGPoint(x: cos(a) * speed, y: sin(a) * speed + 40), life: life, maxLife: life,
+                                          text: text, color: color(i), size: size))
+            }
+        }
+        let gold = NSColor(calibratedRed: 1, green: 0.82, blue: 0.3, alpha: 1)
+        switch b.rarity {
+        case .common, .uncommon:
+            evolveSpan = 1.6
+            burst(14, speed: 90, life: 1.2) { _ in gold }
+        case .rare:
+            evolveSpan = 2.2
+            burst(22, speed: 100, life: 1.4) { i in i % 3 == 2 ? .white : b.tint }
+            burst(8, speed: 55, life: 1.6, text: "✧", size: 14) { _ in b.tint.blended(withFraction: 0.5, of: .white) ?? .white }
+        case .legend:
+            evolveSpan = 3.2
+            burst(28, speed: 135, life: 1.6) { i in NSColor(calibratedHue: CGFloat(i) / 28, saturation: 0.6, brightness: 1, alpha: 1) }
+            burst(16, speed: 70, life: 2, text: "✧", size: 15) { i in NSColor(calibratedHue: CGFloat(i) / 16 + 0.5, saturation: 0.45, brightness: 1, alpha: 1) }
+            for _ in 0..<6 {   // 별이 천천히 떠오른다
+                particles.append(Particle(pos: CGPoint(x: from.x + .random(in: -40...40), y: from.y + .random(in: -10...20)),
+                                          vel: CGPoint(x: .random(in: -10...10), y: .random(in: 25...45)), life: 2.6, maxLife: 2.6,
+                                          text: "★", color: gold, size: .random(in: 11...16)))
+            }
+        case .hidden:
+            evolveSpan = 3
+            for i in 0..<18 {   // 꽃을 덮던 보랏빛 안개가 제각각 흩어진다
+                let a = CGFloat.random(in: 0..<(2 * .pi)), v = CGFloat.random(in: 18...62), life = CGFloat.random(in: 0.8...1.5)
+                particles.append(Particle(pos: CGPoint(x: from.x + cos(a) * 8, y: from.y + sin(a) * 8), vel: CGPoint(x: cos(a) * v, y: sin(a) * v + 12),
+                                          life: life, maxLife: life, text: "●",
+                                          color: NSColor(calibratedRed: 0.36 + CGFloat(i % 3) * 0.06, green: 0.26, blue: 0.5, alpha: .random(in: 0.3...0.55)),
+                                          size: .random(in: 5...11)))
+            }
+            burst(20, speed: 110, life: 1.5) { _ in gold }
+            burst(10, speed: 60, life: 1.9, text: "✧", size: 15) { _ in NSColor(calibratedRed: 1, green: 0.95, blue: 0.7, alpha: 1) }
+        }
+        evolveTime = evolveSpan
+        for _ in 0..<(b.rarity == .common || b.rarity == .uncommon ? 6 : 9) { spawnHeart() }
+    }
+
+    /// 진화 빛: back은 꽃 뒤 빛무리, 아니면 꽃 앞 반짝이·퍼지는 고리 (등급이 높을수록 화려하게)
+    func evolveAura(_ ctx: CGContext, at c: CGPoint, back: Bool) {
+        guard evolveTime > 0 else { return }
+        let left = min(1, evolveTime / evolveSpan), t = 1 - left
+        let rarity = evolveBloom?.rarity ?? .common
+        let gold = rgb(1, 0.92, 0.55)
+        if back {
+            switch rarity {
+            case .common, .uncommon: glow(ctx, at: c, radius: 60, color: gold, alpha: left * 0.8)
+            case .rare: glow(ctx, at: c, radius: 70, color: evolveBloom?.tint ?? gold, alpha: left * 0.7)
+            case .legend:
+                glow(ctx, at: c, radius: 84, color: NSColor(calibratedHue: (time * 0.25).truncatingRemainder(dividingBy: 1), saturation: 0.35, brightness: 1, alpha: 1), alpha: left * 0.75)
+                glow(ctx, at: c, radius: 46, color: .white, alpha: left * 0.6)
+            case .hidden: glow(ctx, at: c, radius: 80, color: rgb(1, 0.86, 0.4), alpha: left * 0.85)
+            }
+            return
+        }
+        guard rarity.rawValue >= Bloom.Rarity.rare.rawValue else { return }
+        if rarity == .hidden, t < 0.4 {
+            // 히든: 처음엔 꽃이 보랏빛 안개에 싸여 있다가 소용돌이치며 걷힌다
+            let k = 1 - t / 0.4
+            let veil = rgb(0.3, 0.22, 0.44)
+            glow(ctx, at: c, radius: 30 + (1 - k) * 26, color: veil, alpha: k * k * 0.9)
+            for i in 0..<5 {
+                let a = time * 2.4 + CGFloat(i) / 5 * 2 * .pi
+                let r = 12 + (1 - k) * 30
+                glow(ctx, at: CGPoint(x: c.x + cos(a) * r, y: c.y + sin(a) * r * 0.8), radius: 14, color: veil, alpha: k * 0.6)
+            }
+        }
+        // 퍼지는 빛 고리 (희귀는 한 겹, 전설·히든은 두 겹)
+        let rings = rarity == .rare ? 1 : 2
+        for k in 0..<rings {
+            let p = t * (rarity == .rare ? 1.4 : 1.6) - CGFloat(k) * 0.35
+            guard p > 0, p < 1 else { continue }
+            let r = 16 + p * 80
+            ctx.setLineWidth(2.6 * (1 - p) + 0.6)
+            if rarity == .legend {
+                for seg in 0..<24 {   // 무지개 고리
+                    let a0 = CGFloat(seg) / 24 * 2 * .pi, a1 = CGFloat(seg + 1) / 24 * 2 * .pi
+                    ctx.setStrokeColor(NSColor(calibratedHue: CGFloat(seg) / 24, saturation: 0.55, brightness: 1, alpha: (1 - p) * 0.9).cgColor)
+                    ctx.addArc(center: c, radius: r, startAngle: a0, endAngle: a1 + 0.02, clockwise: false); ctx.strokePath()
+                }
+            } else {
+                let color = rarity == .rare ? (evolveBloom?.tint ?? gold) : rgb(1, 0.85, 0.35)
+                ctx.setStrokeColor(color.withAlphaComponent((1 - p) * 0.85).cgColor)
+                ctx.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)); ctx.strokePath()
+            }
+        }
+        // 꽃 둘레를 도는 반짝이
+        let n = rarity == .rare ? 6 : 10
+        for i in 0..<n {
+            let a = time * (rarity == .rare ? 1.6 : 2.2) + CGFloat(i) / CGFloat(n) * 2 * .pi
+            let rr: CGFloat = rarity == .rare ? 30 : 38
+            let color = rarity == .legend ? NSColor(calibratedHue: CGFloat(i) / CGFloat(n), saturation: 0.45, brightness: 1, alpha: 1)
+                : rarity == .rare ? (i % 2 == 0 ? .white : evolveBloom?.tint ?? gold) : rgb(1, 0.93, 0.6)
+            let twinkle = 0.6 + 0.4 * sin(time * 6 + CGFloat(i) * 1.3)
+            sparkle(ctx, at: CGPoint(x: c.x + cos(a) * rr, y: c.y + sin(a) * rr * 0.8), r: 4.2 * twinkle * min(1, left * 1.6), color: color)
+        }
+    }
+
+    /// 봉숭아 꼬투리가 톡 터지며 씨앗이 튄다
+    func popSeeds() {
+        for i in 0..<12 {
+            let a = CGFloat(i) / 12 * 2 * .pi
+            particles.append(Particle(pos: CGPoint(x: cx + 6, y: gy + Config.plantHeight - 20),
+                                      vel: CGPoint(x: cos(a) * 110, y: sin(a) * 110 + 60), life: 0.9, maxLife: 0.9,
+                                      text: "•", color: NSColor(calibratedRed: 0.45, green: 0.3, blue: 0.18, alpha: 1), size: 11))
+        }
+    }
+
+    /// 민들레 홀씨가 후 날아간다
+    func blowFluff() {
+        for _ in 0..<10 {
+            particles.append(Particle(pos: CGPoint(x: cx + .random(in: -20...20), y: gy + Config.plantHeight + .random(in: -10...10)),
+                                      vel: CGPoint(x: .random(in: 20...70), y: .random(in: 25...60)), life: 2.4, maxLife: 2.4,
+                                      text: "✻", color: NSColor(white: 1, alpha: 0.95), size: .random(in: 9...13)))
+        }
     }
 
     /// 받은 씨앗을 심어 같은 식물의 다음 세대를 시작한다
@@ -2364,16 +2898,6 @@ final class Pet: NSObject {
         saveState()
         say("🌰 씨앗을 심었어요!\n\(growth.generation)대째 \(growth.species.isWord) · 조금 더 빨리 자라요", duration: 7)
         for _ in 0..<3 { spawnHeart() }
-    }
-
-    func repotPlant() {
-        guard growth.potSize < 2 else { say("이미 제일 큰 화분이에요"); return }
-        guard growth.needsRepot else { say("아직 화분이 넉넉해요\n더 자라면 옮겨 주세요", duration: 6); return }
-        _ = growth.repot()
-        saveState()
-        say("🪴 \(growth.pot.name), \(PotDesign.stageNames[growth.potSize])으로 이사했어요!\n뿌리가 시원해요", duration: 6)
-        for _ in 0..<4 { spawnHeart() }
-        jump(height: 300)
     }
 
     func toggleSleep() {
@@ -2427,6 +2951,7 @@ final class Pet: NSObject {
         if hunger >= 1, !restDay { applyGrowth(growth.neglected(for: TimeInterval(dt))) }
         reviveStep(dt)
         sunTime = max(0, sunTime - dt)
+        evolveTime = max(0, evolveTime - dt)
         failTimer = max(0, failTimer - dt)
         if sunTime > 0, Int.random(in: 0..<8) == 0 {
             particles.append(Particle(
@@ -2439,7 +2964,7 @@ final class Pet: NSObject {
         ambientStep(dt)
         if let gift = pendingGift, state == .idle, revive == 0, message == nil {
             pendingGift = nil
-            say("🎁 선물이 왔어요: \(gift.title)!\n(메뉴 › 꾸미기에서 바꿀 수 있어요)", duration: 8)
+            say("🎁 선물이 왔어요: \(gift.title)!\n(⚙️ 설정 › 꾸미기에서 바꿀 수 있어요)", duration: 8)
             for _ in 0..<4 { spawnHeart() }
         }
         routineTimer -= dt
@@ -2526,7 +3051,6 @@ final class Pet: NSObject {
             }
             if stateTimer <= 0 {
                 hunger = 0
-                thirstNotified = false
                 let now = clock()
                 let yesterday = look.streakYesterday(today: now, lastWater: growth.lastWaterDay)
                 let wasLastLeaf = growth.leaves == 1
@@ -2542,6 +3066,7 @@ final class Pet: NSObject {
                     applyGrowth(change)
                 } else {
                     say(waterOn ? "시원하다!\n당신도 물 한 잔 마셔요 💧" : Lines.fed.randomElement()!)
+                    if waterOn { waterSince = now }   // 같이 마시자고 했으니 물 마시기 알림도 여기서 다시 센다
                     for _ in 0..<4 { spawnHeart() }
                 }
                 set(.happy, for: 1.6)
@@ -2632,7 +3157,7 @@ final class Pet: NSObject {
         pendingClick?.cancel()
         if e.clickCount >= 2 {
             pendingClick = nil
-            showToday()
+            if look.workOn { showToday() }
             return
         }
         let work = DispatchWorkItem { [weak self] in self?.pet() }
@@ -2646,6 +3171,7 @@ final class Pet: NSObject {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let bw = Config.bodySize.width, bh = Config.bodySize.height
         let decor = look.decorOn
+        let weather = decor && look.skyOn   // 날씨·배경 그림
         let sc = scene
 
         var sx: CGFloat = 1 + squash * 0.3
@@ -2674,13 +3200,6 @@ final class Pet: NSObject {
         if sunTime > 0 { droop -= 0.4 * sunK }
         if lowBattery, state == .idle || state == .walking { droop += 0.25 }
         if cpuBusy, state == .idle { sway += sin(time * 22) * 0.03 }
-        // 바람: 부는 쪽으로 기울고, 세면 크게 흔들린다 (그림이 facing으로 뒤집히니 곱해 준다)
-        if decor, sc.windLevel > 0, state != .sleeping, state != .dragging, state != .airborne {
-            let lean: CGFloat = sc.windLevel == 2 ? 0.15 : 0.06
-            let shake: CGFloat = sc.windLevel == 2 ? 0.07 : 0.03
-            bend = sc.windSide * (lean + sin(time * 2.7) * shake + sin(time * 6.1) * shake * 0.4)
-            if sc.blizzard { sway += sin(time * 26) * 0.035; tilt += sin(time * 31) * 0.012 }   // 눈보라: 바들바들
-        }
 
         // 마우스를 피하는 중: 반대쪽으로 몸을 빼고 움츠린다
         var dodgeShift: CGFloat = 0
@@ -2713,25 +3232,27 @@ final class Pet: NSObject {
         if sunTime > 0 { drawSun(ctx, alpha: sunK) }
 
         // 밤하늘 별, 흐린 날 구름 (창 좌표)
-        if decor, sc.part == .night, sc.sunny { drawStars(ctx) }
+        if weather, sc.part == .night, sc.sunny { drawStars(ctx) }
         // 해 질 녘 해와 구름은 모양이 거의 안 바뀐다: 한 번 그려 둔 그림을 붙인다 (그라데이션·투명 레이어를 매 프레임 다시 그리지 않게)
-        if decor, sc.part == .evening, sc.sunny {
+        if weather, sc.part == .evening, sc.sunny {
             let minute = Int((sc.duskProgress * 120).rounded())   // 해는 1분에 한 번만 내려간다
             drawSprite(ctx, key: "sunset|\(minute)", rect: CGRect(x: cx - 128, y: gy - 6, width: 84, height: 70)) { c in
                 drawSunset(c, progress: sc.duskProgress)
             }
         }
-        if decor, sc.sky == .cloudy {
+        if weather, sc.sky == .cloudy {
             let at = CGPoint(x: cx - 82 + sin(time * 0.25) * 8, y: gy + 178)
             let box = CGRect(x: -32, y: -14, width: 64, height: 40)
             drawSprite(ctx, key: "cloud", rect: box.offsetBy(dx: at.x, dy: at.y), anchor: box) { c in
                 drawCloud(c, at: .zero)
             }
         }
+        // 비·눈·꽃잎·바람은 잎새 뒤로 지나간다 (화분·얼굴·알약 글자 위를 가로지르면 지저분해 보인다)
+        for p in particles where Particle.weather.contains(p.text) { drawParticle(ctx, p) }
         endBackFade(ctx)
 
         // 해 질 녘에는 잎새 전체에 노을빛을 얹는다
-        let dusk = decor && sc.part == .evening && sc.sunny
+        let dusk = weather && sc.part == .evening && sc.sunny
         if dusk { ctx.beginTransparencyLayer(auxiliaryInfo: nil) }
 
         ctx.saveGState()
@@ -2747,16 +3268,16 @@ final class Pet: NSObject {
 
         // 비 오는 날: 비를 반기며 잎을 활짝 편다 (선인장은 비가 별로)
         let species = growth.species
-        let rainJoy = decor && sc.rainy && species.likesRain
+        let rainJoy = weather && sc.rainy && species.likesRain
         if rainJoy, state == .idle || state == .walking { droop -= 0.35 }
         // 과습: 물에 불어 축 처진다
         droop += CGFloat(max(0, growth.soggy - 0.3)) * 0.45
 
-        // 화분 크기는 늘 같다 (화면을 더 차지하지 않게). 모양은 고른 디자인, 분갈이 단계는 띠·받침 접시로 보인다
+        // 화분 크기는 늘 같다 (화면을 더 차지하지 않게). 모양은 고른 디자인
         ctx.saveGState()
         potToView = ctx.ctm.concatenating(baseCTM.inverted())
 
-        drawPot(ctx, design: growth.pot, stage: growth.potSize, line: potLine)
+        drawPot(ctx, design: growth.pot, line: potLine)
         let soil = Config.soilColor.blended(withFraction: wilt * 0.7, of: Config.drySoilColor) ?? Config.soilColor
         let wetSoil = soil.blended(withFraction: CGFloat(growth.soggy) * 0.5, of: NSColor(calibratedRed: 0.18, green: 0.12, blue: 0.09, alpha: 1)) ?? soil
         ctx.setFillColor(wetSoil.cgColor)
@@ -2779,22 +3300,21 @@ final class Pet: NSObject {
             autumnTip: plantSeason(sc).on && plantSeason(sc).season == .autumn
                 ? (Config.autumnColor.blended(withFraction: wilt * 0.6, of: Config.witheredColor) ?? Config.autumnColor) : nil,
             dew: decor && sc.part == .morning && !sc.rainy && sc.sky != .snow,
-            rainJoy: rainJoy, stature: growth.stature(today: dayString(clock())))
+            rainJoy: rainJoy, stature: currentStature())
         ctx.saveGState()
         let shape: PlantShape
         switch species {
-        case .sprout, .sunflower, .tomato: shape = drawStemPlant(ctx, pose, species: species, sc: sc)
+        case .sprout, .sunflower: shape = drawStemPlant(ctx, pose, species: species, sc: sc)
         case .cactus: shape = drawCactus(ctx, pose)
-        case .pine, .cherry: shape = drawBonsai(ctx, pose, species: species, sc: sc)
+        case .cherry: shape = drawCherry(ctx, pose, sc: sc)
         }
         if rainJoy { drawSplashes(ctx, tip: shape.tip) }
         if decor, sc.holiday == .christmas { drawLights(ctx, along: shape.along) }
         ctx.restoreGState()
         plantTop = shape.top
 
-        // 토분 테두리 꾸미기: 여름 선글라스, 리본, 모자
+        // 토분 테두리 꾸미기: 리본, 모자
         ctx.saveGState()
-        if decor, sc.season == .summer, sc.part == .day || sc.part == .morning, sc.sunny { drawSunglasses(ctx) }
         if look.has(.ribbon) { drawRibbon(ctx) }
         drawHeadwear(ctx, decor: decor, scene: sc)
         ctx.restoreGState()
@@ -2824,7 +3344,7 @@ final class Pet: NSObject {
         drawFace(ctx, thirst: thirst, wilt: wilt)
 
         // 더운 날 땀방울
-        if (decor && sc.hot) || cpuBusy, state == .idle || state == .walking, antic == nil {
+        if (weather && sc.hot) || cpuBusy, state == .idle || state == .walking, antic == nil {
             let t = (time * 0.5).truncatingRemainder(dividingBy: 1)
             drawDrop(ctx, at: CGPoint(x: 22, y: 40 - t * 10), size: 6.5, alpha: 1 - t * 0.5)
         }
@@ -2861,45 +3381,13 @@ final class Pet: NSObject {
         if overtime != nil, state != .sleeping, state != .dragging, state != .airborne {
             drawMug(ctx, at: CGPoint(x: cx + 50, y: gy))   // 화분 옆 커피 한 잔
         }
-        if look.slackOn, let badge = slackBadge {
+        if look.slackOn, look.workOn, let badge = slackBadge {
             drawPill(ctx, badge.isEmpty ? "💬" : "💬 \(badge)", at: CGPoint(x: cx - 80, y: gy + 66))
         }
 
-        // 파티클
+        // 파티클 (날씨 파티클은 위에서 배경과 함께 그렸다)
         beginBackFade(ctx)
-        for p in particles {
-            if p.text == Particle.rainStreak {
-                // 빗줄기는 떨어지는 방향과 같은 방향의 짧은 선
-                let speed = max(1, hypot(p.vel.x, p.vel.y))
-                let d = CGPoint(x: p.vel.x / speed * p.size, y: p.vel.y / speed * p.size)
-                ctx.setStrokeColor(p.color.withAlphaComponent(p.color.alphaComponent * min(1, p.life / p.maxLife * 1.5)).cgColor)
-                ctx.setLineWidth(2); ctx.setLineCap(.round)
-                ctx.move(to: CGPoint(x: p.pos.x - d.x / 2, y: p.pos.y - d.y / 2))
-                ctx.addLine(to: CGPoint(x: p.pos.x + d.x / 2, y: p.pos.y + d.y / 2))
-                ctx.strokePath()
-                continue
-            }
-            if p.text == Particle.gustFlake {
-                let a = min(1, p.life / p.maxLife * 3)
-                let speed = max(1, hypot(p.vel.x, p.vel.y))
-                let tail = CGPoint(x: -p.vel.x / speed * p.size * 5, y: -p.vel.y / speed * p.size * 5)
-                ctx.setStrokeColor(p.color.withAlphaComponent(0.45 * a).cgColor)
-                ctx.setLineWidth(p.size * 0.8); ctx.setLineCap(.round)
-                ctx.move(to: p.pos); ctx.addLine(to: CGPoint(x: p.pos.x + tail.x, y: p.pos.y + tail.y)); ctx.strokePath()
-                ctx.setFillColor(NSColor.white.withAlphaComponent(a).cgColor)
-                let r = CGRect(x: p.pos.x - p.size, y: p.pos.y - p.size, width: p.size * 2, height: p.size * 2)
-                ctx.fillEllipse(in: r)
-                ctx.setStrokeColor(p.color.withAlphaComponent(a).cgColor); ctx.setLineWidth(1); ctx.strokeEllipse(in: r)
-                continue
-            }
-            if p.text == Particle.windStreak {
-                drawWindStreak(ctx, at: p.pos, length: p.size, side: p.vel.x >= 0 ? 1 : -1,
-                               alpha: p.color.alphaComponent * min(1, p.life / p.maxLife * 3, (p.maxLife - p.life) * 4))
-                continue
-            }
-            drawText(p.text, at: p.pos, size: p.size, color: p.color.withAlphaComponent(min(1, p.life / p.maxLife * 1.5)))
-        }
-
+        for p in particles where !Particle.weather.contains(p.text) { drawParticle(ctx, p) }
         endBackFade(ctx)
 
         // 말풍선
@@ -2907,6 +3395,33 @@ final class Pet: NSObject {
             drawBubble(message, ctx: ctx, top: gy + bob + (plantTop + 24) * sy,
                        roof: (currentScreen.maxY - origin.y) / scale)
         }
+    }
+
+    /// 파티클 하나. 날씨 파티클은 창 가장자리 띠에서 흐려진다
+    func drawParticle(_ ctx: CGContext, _ p: Particle) {
+        let weather = Particle.weather.contains(p.text)
+        if weather {
+            let band: CGFloat = 28
+            let w = Config.windowSize.width, h = Config.windowSize.height
+            let edge = min(p.pos.x, w - p.pos.x, p.pos.y, h - p.pos.y) / band
+            guard edge > 0 else { return }
+            ctx.saveGState()
+            if edge < 1 { ctx.setAlpha(edge * edge * (3 - 2 * edge)) }   // 부드럽게 (smoothstep)
+        }
+        defer { if weather { ctx.restoreGState() } }
+        if p.text == Particle.rainStreak {
+            // 빗줄기는 떨어지는 방향과 같은 방향의 짧은 선. 30번으로 그릴 때는 더 움직인 만큼 꼬리를 늘린다
+            let speed = max(1, hypot(p.vel.x, p.vel.y))
+            let d = CGPoint(x: p.vel.x / speed * p.size, y: p.vel.y / speed * p.size)
+            let tail = CGPoint(x: p.vel.x * blurTime, y: p.vel.y * blurTime)
+            ctx.setStrokeColor(p.color.withAlphaComponent(p.color.alphaComponent * min(1, p.life / p.maxLife * 1.5)).cgColor)
+            ctx.setLineWidth(1 + p.color.alphaComponent); ctx.setLineCap(.round)   // 가까운(진한) 빗줄기일수록 굵게
+            ctx.move(to: CGPoint(x: p.pos.x - d.x / 2 - tail.x, y: p.pos.y - d.y / 2 - tail.y))
+            ctx.addLine(to: CGPoint(x: p.pos.x + d.x / 2, y: p.pos.y + d.y / 2))
+            ctx.strokePath()
+            return
+        }
+        drawText(p.text, at: p.pos, size: p.size, color: p.color.withAlphaComponent(min(1, p.life / p.maxLife * 1.5)))
     }
 
     // MARK: 그려 둔 그림 (스프라이트)
@@ -2982,11 +3497,9 @@ final class Pet: NSObject {
                 eyes = .half; mouth = .flat; cheek = 0.5; tired = true   // 야근: 퀭한 눈에 다크서클
             } else if lowBattery {
                 eyes = .half; mouth = .flat                      // 배터리 부족: 졸림
-            } else if look.decorOn, scene.blizzard {
-                eyes = .squeeze; mouth = .o; cheek = 1.5         // 눈보라: 질끈 감고 브르르
-            } else if look.decorOn, scene.rainy, !growth.species.likesRain {
+            } else if look.decorOn, look.skyOn, scene.rainy, !growth.species.likesRain {
                 brows = .sad; mouth = .flat                      // 선인장: 비는 별로
-            } else if look.decorOn, scene.rainy {
+            } else if look.decorOn, look.skyOn, scene.rainy {
                 mouth = .grin; cheek = 1.5                       // 비: 반갑다
             } else if thirst > 0.5 || wilt > 0.35 {
                 brows = .sad; mouth = .frown; cheek = 0.4        // 목마름: 시무룩
@@ -3120,9 +3633,28 @@ final class Pet: NSObject {
 
     // MARK: 꾸미기 그리기 (토분 좌표: 바닥 가운데가 원점, 위가 +y)
 
-    func fillStroke(_ ctx: CGContext, _ path: CGPath, _ fill: NSColor, width: CGFloat = 1.6) {
+    /// 경로 안을 방사형 그라데이션으로 칠하고 테두리를 두른다 (꽃잎: 밑동 → 끝)
+    func fillRadial(_ ctx: CGContext, _ path: CGPath, colors: [NSColor], stops: [CGFloat], center: CGPoint = .zero, radius: CGFloat, line: CGFloat = 1, lineColor: NSColor = Config.potLine) {
+        ctx.saveGState(); ctx.addPath(path); ctx.clip()
+        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors.map { $0.cgColor } as CFArray, locations: stops) {
+            ctx.drawRadialGradient(g, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [.drawsAfterEndLocation])
+        }
+        ctx.restoreGState()
+        if line > 0 { ctx.setStrokeColor(lineColor.cgColor); ctx.setLineWidth(ow(line)); ctx.addPath(path); ctx.strokePath() }
+    }
+
+    func fillStroke(_ ctx: CGContext, _ path: CGPath, _ fill: NSColor, width: CGFloat = 1.6, outline: Bool = true) {
         ctx.setFillColor(fill.cgColor); ctx.addPath(path); ctx.fillPath()
-        ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(width); ctx.addPath(path); ctx.strokePath()
+        ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(outline ? ow(width) : width); ctx.addPath(path); ctx.strokePath()
+    }
+
+    /// 화분에 핀 꽃은 잎·줄기·화분과 그림체를 맞춘다: 테두리는 잎만큼 굵게, 결·윤곽 같은 가는 선은 빼고 (도감 아이콘은 그대로 자세히)
+    var potStyle = false
+    func ow(_ w: CGFloat) -> CGFloat { potStyle && w >= 0.9 ? max(w, 1.2) : w }   // 큰 꽃잎 테두리만. 수국·물망초 같은 작은 꽃송이 테는 그대로 (굵히면 뭉개진다), 0 은 테두리 없음
+    /// 가는 장식 선: 화분에선 그리지 않는다 (색을 지워 둔다. 다음 선은 늘 색부터 정한다)
+    func fine(_ ctx: CGContext, _ w: CGFloat) {
+        ctx.setLineWidth(w)
+        if potStyle { ctx.setStrokeColor(NSColor.clear.cgColor) }
     }
 
     /// 뒤집힌 좌표계에서도 글자가 바로 보이게 쓴다
@@ -3173,22 +3705,6 @@ final class Pet: NSObject {
     }
 
     /// 바람 줄기: 가로선 끝이 동그랗게 말린 모양. side 쪽으로 날아간다
-    func drawWindStreak(_ ctx: CGContext, at c: CGPoint, length: CGFloat, side: CGFloat, alpha: CGFloat) {
-        ctx.saveGState()
-        ctx.translateBy(x: c.x, y: c.y)
-        ctx.scaleBy(x: side, y: 1)
-        ctx.setStrokeColor(NSColor(calibratedRed: 0.6, green: 0.68, blue: 0.78, alpha: alpha).cgColor)
-        ctx.setLineWidth(2); ctx.setLineCap(.round)
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: -length, y: 0))
-        path.addLine(to: CGPoint(x: 0, y: 0))
-        path.addCurve(to: CGPoint(x: 2, y: 8), control1: CGPoint(x: 7, y: 0), control2: CGPoint(x: 8, y: 7))
-        path.addCurve(to: CGPoint(x: -2, y: 4), control1: CGPoint(x: -1, y: 8.5), control2: CGPoint(x: -2.5, y: 6))
-        path.move(to: CGPoint(x: -length * 0.75, y: -6))
-        path.addLine(to: CGPoint(x: -length * 0.15, y: -6))
-        ctx.addPath(path); ctx.strokePath()
-        ctx.restoreGState()
-    }
 
     /// 해 질 녘: 왼쪽 지평선에 걸친 해가 졸린 얼굴로 천천히 가라앉는다
     func drawSunset(_ ctx: CGContext, progress: CGFloat) {
@@ -3247,11 +3763,15 @@ final class Pet: NSObject {
                                                           .foregroundColor: Config.lineColor])
         }
         let r = CGRect(x: c.x - sz.width / 2 - 7, y: c.y - sz.height / 2 - 3, width: sz.width + 14, height: sz.height + 6)
-        let corner: CGFloat = 6   // 말풍선처럼 살짝만 둥글게 (알약 모양은 너무 동글동글해 보인다)
-        let pill = CGPath(roundedRect: r, cornerWidth: corner, cornerHeight: corner, transform: nil)
-        ctx.setFillColor(NSColor.white.withAlphaComponent(0.95).cgColor); ctx.addPath(pill); ctx.fillPath()
-        ctx.setStrokeColor(Config.lineColor.withAlphaComponent(0.7).cgColor); ctx.setLineWidth(1.4); ctx.addPath(pill); ctx.strokePath()
-        str.draw(at: CGPoint(x: r.minX + 7, y: r.minY + 3))
+        // 글자 그리기(조판·이모지 글꼴 찾기)가 매 프레임 그리기 시간의 40% 가까이 들었다: 알약째 한 번 그려 두고 붙인다.
+        // 테두리 두께만큼 넓히고 정수 자리에 맞춰, 붙일 때 픽셀이 어긋나 흐려지지 않게 한다
+        drawSprite(ctx, key: "pill|" + text, rect: r.insetBy(dx: -2, dy: -2).integral) { c in
+            let corner: CGFloat = 6   // 말풍선처럼 살짝만 둥글게 (알약 모양은 너무 동글동글해 보인다)
+            let pill = CGPath(roundedRect: r, cornerWidth: corner, cornerHeight: corner, transform: nil)
+            c.setFillColor(NSColor.white.withAlphaComponent(0.95).cgColor); c.addPath(pill); c.fillPath()
+            c.setStrokeColor(Config.lineColor.withAlphaComponent(0.7).cgColor); c.setLineWidth(1.4); c.addPath(pill); c.strokePath()
+            str.draw(at: CGPoint(x: r.minX + 7, y: r.minY + 3))
+        }
     }
 
     /// 비 오는 날: 잎 위로 빗방울이 톡톡 튄다 (자리마다 번갈아)
@@ -3303,17 +3823,9 @@ final class Pet: NSObject {
     }()
     static func snowOutline() -> CGPath { snowOutlineCache }
 
-    /// 화분: 받침 접시(큰 화분) → 몸통과 무늬 → 단계 띠(중간 화분부터) → 손잡이·다리 같은 덧붙이 → 테두리
-    func drawPot(_ ctx: CGContext, design d: PotDesign, stage: Int, line: CGColor) {
+    /// 화분: 몸통과 무늬 → 손잡이·다리 같은 덧붙이 → 테두리
+    func drawPot(_ ctx: CGContext, design d: PotDesign, line: CGColor) {
         let body = d.bodyPath
-        if stage >= 2 {
-            // 받침 접시
-            let saucer = CGPath(roundedRect: CGRect(x: -41, y: -4, width: 82, height: 10), cornerWidth: 5, cornerHeight: 5, transform: nil)
-            ctx.setFillColor(d.accent.cgColor); ctx.addPath(saucer); ctx.fillPath()
-            ctx.setStrokeColor(line); ctx.setLineWidth(2); ctx.addPath(saucer); ctx.strokePath()
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor); ctx.setLineWidth(1.2)
-            ctx.move(to: CGPoint(x: -35, y: 3)); ctx.addLine(to: CGPoint(x: 35, y: 3)); ctx.strokePath()
-        }
         if d == .crate {
             // 상자 다리
             for x in [CGFloat(-29), 21] {
@@ -3340,15 +3852,6 @@ final class Pet: NSObject {
         ctx.setFillColor(d.body.cgColor); ctx.addPath(body); ctx.fillPath()
         ctx.saveGState(); ctx.addPath(body); ctx.clip()
         drawPotPattern(ctx, d)
-        if stage >= 1 {
-            // 단계 띠: 테두리 밑에 굵게
-            let top = d.rimRect.minY
-            ctx.setFillColor(d.accent.cgColor); ctx.fill(CGRect(x: -40, y: top - 9, width: 80, height: 9))
-            ctx.setStrokeColor(line); ctx.setLineWidth(1.8)
-            ctx.move(to: CGPoint(x: -40, y: top - 9)); ctx.addLine(to: CGPoint(x: 40, y: top - 9)); ctx.strokePath()
-            ctx.setFillColor(NSColor.white.withAlphaComponent(0.8).cgColor)
-            for k in 0..<7 { ctx.fillEllipse(in: CGRect(x: -27 + CGFloat(k) * 9 - 1.8, y: top - 6.3, width: 3.6, height: 3.6)) }
-        }
         ctx.restoreGState()
         ctx.setStrokeColor(line); ctx.setLineWidth(2.5); ctx.addPath(body); ctx.strokePath()
         if d == .bucket {
@@ -3453,18 +3956,6 @@ final class Pet: NSObject {
             ctx.setFillColor(NSColor(calibratedRed: 0.85, green: 0.93, blue: 1, alpha: 0.95).cgColor); ctx.addPath(icicle); ctx.fillPath()
             ctx.setStrokeColor(edge); ctx.setLineWidth(1); ctx.addPath(icicle); ctx.strokePath()
         }
-    }
-
-    func drawSunglasses(_ ctx: CGContext) {
-        let dark = NSColor(calibratedWhite: 0.16, alpha: 0.95)
-        for x in [CGFloat(-12), 5] {
-            let lens = CGPath(roundedRect: CGRect(x: x, y: 47, width: 13, height: 8), cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
-            ctx.setFillColor(dark.cgColor); ctx.addPath(lens); ctx.fillPath()
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.6).cgColor); ctx.setLineWidth(1.2)
-            ctx.move(to: CGPoint(x: x + 3, y: 53)); ctx.addLine(to: CGPoint(x: x + 6, y: 50.5)); ctx.strokePath()
-        }
-        ctx.setStrokeColor(dark.cgColor); ctx.setLineWidth(1.8)
-        ctx.move(to: CGPoint(x: 1, y: 52)); ctx.addQuadCurve(to: CGPoint(x: 5, y: 52), control: CGPoint(x: 3, y: 54)); ctx.strokePath()
     }
 
     func drawRibbon(_ ctx: CGContext) {
@@ -3712,9 +4203,9 @@ final class Pet: NSObject {
 
     // MARK: 식물 종류별 그리기 (화분 좌표, 흙 위 y≈58에서 자란다)
 
-    /// 줄기가 있는 식물: 새싹, 해바라기, 방울토마토
+    /// 줄기가 있는 식물: 새싹, 해바라기
     func drawStemPlant(_ ctx: CGContext, _ f: PlantPose, species: Species, sc: Scene) -> PlantShape {
-        let tall: CGFloat = species == .sunflower ? 140 : species == .tomato ? 116 : 120
+        let tall: CGFloat = species == .sunflower ? 140 : 120
         let h = tall * (1 + 0.24 * f.stature)
         let base = CGPoint(x: 0, y: 58)
         let tip = CGPoint(x: (f.sway + f.bend) * 40, y: h - 14 - f.droop * 12 - abs(f.bend) * 10)
@@ -3730,19 +4221,20 @@ final class Pet: NSObject {
         stem.move(to: base)
         stem.addQuadCurve(to: tip, control: ctrl)
         ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(6 * thick); ctx.addPath(stem); ctx.strokePath()
-        let stemBase = species == .tomato ? NSColor(calibratedRed: 0.36, green: 0.56, blue: 0.27, alpha: 1) : Config.stemColor
-        let stemColor = stemBase.blended(withFraction: f.wilt * 0.5, of: Config.witheredColor) ?? stemBase
+        let stemColor = Config.stemColor.blended(withFraction: f.wilt * 0.5, of: Config.witheredColor) ?? Config.stemColor
         ctx.setStrokeColor(stemColor.cgColor); ctx.setLineWidth(3 * thick); ctx.addPath(stem); ctx.strokePath()
 
         // 잎: 기본 세 장(왼쪽 아래·오른쪽 가운데·맨 위), 자라면 4·5번째가 붙고 시들면 맨 위 한 장만 남는다
-        let baseLeaf: NSColor
+        var baseLeaf: NSColor
         switch species {
-        case .tomato: baseLeaf = NSColor(calibratedRed: 0.34, green: 0.6, blue: 0.29, alpha: 1)
         case .sunflower: baseLeaf = NSColor(calibratedRed: 0.42, green: 0.68, blue: 0.3, alpha: 1)
         default: baseLeaf = Config.leafColor
         }
+        let bloom = species == .sprout ? growth.bloom : nil
+        if let c = bloom?.leafColor { baseLeaf = c }
+        let autumnTip = bloom == .camellia ? nil : f.autumnTip   // 동백 잎은 사계절 푸르다
         let leafColor = f.tint(baseLeaf)
-        let size = (species == .sunflower ? 1.18 : species == .tomato ? 0.92 : 1) * (1 - 0.14 * f.stature)
+        let size = (species == .sunflower ? 1.18 : 1) * (1 - 0.14 * f.stature)
         let n = f.n
         // 다음에 떨어질 잎(5→왼쪽 아래, 4→오른쪽 아래, 3→오른쪽 가운데, 2→왼쪽)이 가장 먼저 바싹 마른다
         let nextToFall: Int? = n >= 2 ? [2: 0, 3: 1, 4: 3, 5: 4][n] : nil
@@ -3753,12 +4245,8 @@ final class Pet: NSObject {
             let sag = doomed ? f.wilt * 0.35 * droopSign : 0
             let dry = f.wilt * (doomed ? 0.9 : 0.6)
             let line = Config.leafLine.blended(withFraction: dry, of: Config.potLine) ?? Config.leafLine   // 테두리도 갈색으로
-            if species == .tomato {
-                // 토마토 잎은 작은 잎이 곁에 하나 더 붙은 겹잎
-                drawLeaf(ctx, at: p, angle: angle + sag + 0.55 * droopSign, length: length * size * curl * 0.55, color: color, line: line)
-            }
             drawLeaf(ctx, at: p, angle: angle + sag, length: length * size * curl, color: color, line: line,
-                     tip: f.autumnTip, dew: (f.dew && slot == 2) || f.rainJoy)
+                     tip: autumnTip, dew: (f.dew && slot == 2) || f.rainJoy)
         }
         if n >= 5 {   // 다섯 번째: 왼쪽 아래 작은 잎
             leaf(4, at: onStem(0.12), angle: .pi - 0.35 + droop + sway + sin(time * 1.8 + 3) * 0.04, length: 26, droopSign: 1)
@@ -3782,26 +4270,1907 @@ final class Pet: NSObject {
             drawSunflowerHead(ctx, at: tip, angle: turn + droop * 0.9 + sway * 0.5,
                               open: growth.flower, seeds: growth.fruit > 0, wilt: f.wilt)
             top = tip.y + 34
+        } else if bloom == .clover || bloom == .luckyClover {
+            // 클로버: 맨 위 잎 대신 하트 잎 뭉치, 꽃은 그 위 짧은 꽃대에
+            drawCloverLeaves(ctx, at: tip, four: bloom == .luckyClover, color: leafColor, droop: droop)
+            if growth.flower {
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.6)
+                ctx.move(to: tip); ctx.addLine(to: CGPoint(x: tip.x + 4, y: tip.y + 16)); ctx.strokePath()
+                drawBloom(ctx, bloom!, at: CGPoint(x: tip.x + 4, y: tip.y + 19), sc: sc, wilt: f.wilt)
+                top = tip.y + 26
+            } else {
+                top = tip.y + 14
+            }
+        } else if let bloom, growth.flower {
+            // 완성체: 맨 위 잎은 옆으로 비켜 주고, 줄기 끝에 꽃이 크게 핀다
+            leaf(2, at: onStem(0.86), angle: .pi - 0.75 + droop + sway + sin(time * 1.6 + 4) * 0.04, length: 28, droopSign: 1)
+            let c = CGPoint(x: tip.x, y: tip.y + 6)
+            evolveAura(ctx, at: c, back: true)
+            drawBloom(ctx, bloom, at: c, scale: 1.35, sc: sc, wilt: f.wilt)
+            evolveAura(ctx, at: c, back: false)
+            top = tip.y + (bloom.tall ? 40 : 24)
         } else {
             leaf(2, at: tip, angle: .pi / 2 + 0.2 + droop * 1.6 + sway * 1.5, length: 32, droopSign: 1)
-            if species == .sprout, growth.flower { drawFlower(ctx, at: CGPoint(x: tip.x - 2, y: tip.y + 8)) }
+            if species == .sprout, growth.flower {
+                let c = CGPoint(x: tip.x - 2, y: tip.y + 8)
+                evolveAura(ctx, at: c, back: true)
+                drawBud(ctx, at: c)
+                evolveAura(ctx, at: c, back: false)
+            }
+        }
+        // 덤으로 피는 꽃: 가을 코스모스, 생일·기념일 장미
+        if let bloom, growth.flower, (bloom == .cosmos && sc.season == .autumn) || (bloom == .rose && sc.holiday != nil) {
+            let p = onStem(0.7)
+            let side: CGFloat = bloom == .cosmos ? 1 : -1
+            let c = CGPoint(x: p.x + side * 16, y: p.y + 10)
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.6)
+            ctx.move(to: p); ctx.addQuadCurve(to: c, control: CGPoint(x: p.x + side * 12, y: p.y)); ctx.strokePath()
+            drawBloom(ctx, bloom, at: c, scale: 0.75, sc: sc, wilt: f.wilt)
         }
 
-        // 방울토마토: 노란 꽃과 빨간 열매 / 새싹: 씨앗 꼬투리
-        if species == .tomato {
-            if growth.flower {
-                let a = onStem(0.52), b = onStem(0.8)
-                drawTinyFlower(ctx, at: CGPoint(x: a.x - 13, y: a.y + 6))
-                drawTinyFlower(ctx, at: CGPoint(x: b.x + 12, y: b.y + 4))
+        if species == .sprout, growth.fruit > 0 {
+            if let bloom { drawBloomFruit(ctx, bloom, along: onStem, wilt: f.wilt) } else { drawPod(ctx, from: onStem(0.6)) }
+        }
+        return PlantShape(tip: tip, top: top, along: onStem)
+    }
+
+    // MARK: 새싹 완성체 그리기 (꽃 가운데가 원점, 위가 +y)
+
+    func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> NSColor { NSColor(calibratedRed: r, green: g, blue: b, alpha: 1) }
+
+    /// 가운데를 둘러싼 꽃잎 n장 (둥근 꽃잎, pointed 면 끝이 뾰족한 꽃잎)
+    func petalRing(_ ctx: CGContext, at c: CGPoint = .zero, n: Int, inner: CGFloat, len: CGFloat, width w: CGFloat, rot: CGFloat = 0,
+                   pointed: Bool = false, line: CGFloat = 1, color: (Int) -> NSColor) {
+        for i in 0..<n {
+            ctx.saveGState()
+            ctx.translateBy(x: c.x, y: c.y)
+            ctx.rotate(by: rot + CGFloat(i) / CGFloat(n) * 2 * .pi)
+            let p = CGMutablePath()
+            if pointed {
+                p.move(to: CGPoint(x: inner, y: 0))
+                p.addQuadCurve(to: CGPoint(x: inner + len, y: 0), control: CGPoint(x: inner + len * 0.5, y: w))
+                p.addQuadCurve(to: CGPoint(x: inner, y: 0), control: CGPoint(x: inner + len * 0.5, y: -w))
+            } else {
+                p.addEllipse(in: CGRect(x: inner, y: -w / 2, width: len, height: w))
             }
-            let spots = [onStem(0.58), onStem(0.74), onStem(0.45)]
-            let offsets = [CGPoint(x: 15, y: -9), CGPoint(x: -15, y: -8), CGPoint(x: -14, y: -9)]
-            for i in 0..<min(growth.fruit, 3) {
-                drawTomato(ctx, at: CGPoint(x: spots[i].x + offsets[i].x, y: spots[i].y + offsets[i].y), wilt: f.wilt)
+            fillStroke(ctx, p, color(i), width: line)
+            ctx.restoreGState()
+        }
+    }
+
+    func dot(_ ctx: CGContext, _ c: CGPoint, _ r: CGFloat, _ color: NSColor, line: Bool = true) {
+        let p = CGPath(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2), transform: nil)
+        if line { fillStroke(ctx, p, color, width: 1, outline: false) } else { ctx.setFillColor(color.cgColor); ctx.addPath(p); ctx.fillPath() }
+    }
+
+    /// 네 갈래 반짝이
+    func sparkle(_ ctx: CGContext, at p: CGPoint, r: CGFloat, color: NSColor) {
+        guard r > 0.3 else { return }
+        let s = CGMutablePath()
+        s.move(to: CGPoint(x: p.x, y: p.y + r))
+        s.addQuadCurve(to: CGPoint(x: p.x + r, y: p.y), control: p)
+        s.addQuadCurve(to: CGPoint(x: p.x, y: p.y - r), control: p)
+        s.addQuadCurve(to: CGPoint(x: p.x - r, y: p.y), control: p)
+        s.addQuadCurve(to: CGPoint(x: p.x, y: p.y + r), control: p)
+        ctx.setFillColor(color.cgColor); ctx.addPath(s); ctx.fillPath()
+    }
+
+    func glow(_ ctx: CGContext, at c: CGPoint, radius: CGFloat, color: NSColor, alpha: CGFloat) {
+        guard alpha > 0.01, let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                               colors: [color.withAlphaComponent(alpha).cgColor, color.withAlphaComponent(0).cgColor] as CFArray,
+                                               locations: [0, 1]) else { return }
+        ctx.drawRadialGradient(g, startCenter: c, startRadius: 0, endCenter: c, endRadius: radius, options: [])
+    }
+
+    /// 진화를 기다리는 꽃봉오리: 끝이 환하게 물들고 둘레에 반짝이가 돈다
+    func drawBud(_ ctx: CGContext, at c: CGPoint) {
+        let pulse = 0.5 + 0.5 * sin(time * 2.4)
+        glow(ctx, at: CGPoint(x: c.x, y: c.y + 3), radius: 24 + 4 * pulse, color: rgb(1, 0.93, 0.55), alpha: 0.35 + 0.25 * pulse)
+        let sepal = rgb(0.4, 0.62, 0.28)
+        for s in [CGFloat(-1), 1] {
+            let p = CGMutablePath()
+            p.move(to: CGPoint(x: c.x, y: c.y - 7))
+            p.addQuadCurve(to: CGPoint(x: c.x + s * 8, y: c.y + 3), control: CGPoint(x: c.x + s * 10, y: c.y - 6))
+            p.addQuadCurve(to: CGPoint(x: c.x, y: c.y - 7), control: CGPoint(x: c.x + s * 2, y: c.y - 1))
+            fillRadial(ctx, p, colors: [sepal.blended(withFraction: 0.2, of: .black) ?? sepal, sepal.blended(withFraction: 0.25, of: .white) ?? sepal], stops: [0, 1], center: CGPoint(x: c.x, y: c.y - 7), radius: 12, line: 1)
+        }
+        let bud = CGMutablePath()
+        bud.move(to: CGPoint(x: c.x, y: c.y + 12))
+        bud.addCurve(to: CGPoint(x: c.x, y: c.y - 6), control1: CGPoint(x: c.x + 10, y: c.y + 4), control2: CGPoint(x: c.x + 8, y: c.y - 6))
+        bud.addCurve(to: CGPoint(x: c.x, y: c.y + 12), control1: CGPoint(x: c.x - 8, y: c.y - 6), control2: CGPoint(x: c.x - 10, y: c.y + 4))
+        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                              colors: [rgb(0.5, 0.72, 0.32).cgColor, rgb(1, 0.86, 0.92).cgColor] as CFArray, locations: [0.15, 0.9]) {
+            ctx.saveGState(); ctx.addPath(bud); ctx.clip()
+            ctx.drawLinearGradient(g, start: CGPoint(x: c.x, y: c.y - 6), end: CGPoint(x: c.x, y: c.y + 12), options: [])
+            ctx.restoreGState()
+        }
+        ctx.saveGState(); ctx.addPath(bud); ctx.clip()   // 감싼 꽃잎 겹선과 끝의 분홍 물
+        ctx.setStrokeColor(rgb(0.86, 0.5, 0.62).withAlphaComponent(0.55).cgColor); ctx.setLineWidth(0.8)
+        ctx.move(to: CGPoint(x: c.x - 5, y: c.y - 3)); ctx.addQuadCurve(to: CGPoint(x: c.x + 1, y: c.y + 11), control: CGPoint(x: c.x + 3, y: c.y + 2)); ctx.strokePath()
+        ctx.move(to: CGPoint(x: c.x + 5.5, y: c.y - 1)); ctx.addQuadCurve(to: CGPoint(x: c.x + 2, y: c.y + 9), control: CGPoint(x: c.x + 1.5, y: c.y + 3)); ctx.strokePath()
+        ctx.setFillColor(NSColor.white.withAlphaComponent(0.45).cgColor)
+        ctx.fillEllipse(in: CGRect(x: c.x - 4.2, y: c.y + 1, width: 1.8, height: 5))   // 윤기
+        ctx.restoreGState()
+        ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.4); ctx.addPath(bud); ctx.strokePath()
+        for i in 0..<3 {
+            let a = time * 1.2 + CGFloat(i) * 2.094
+            sparkle(ctx, at: CGPoint(x: c.x + cos(a) * 17, y: c.y + 3 + sin(a) * 10),
+                    r: 2.6 + 1.4 * sin(time * 3 + CGFloat(i)), color: rgb(1, 0.85, 0.3))
+        }
+    }
+
+    /// 클로버 잎: 하트 잎이 셋(네잎클로버는 넷)
+    func drawCloverLeaves(_ ctx: CGContext, at c: CGPoint, four: Bool, color: NSColor, droop: CGFloat) {
+        let n = four ? 4 : 3
+        if four {   // 네잎클로버: 네 잎 둘레에 행운의 연둣빛 후광
+            glow(ctx, at: c, radius: 30, color: rgb(0.72, 0.96, 0.42), alpha: 0.42 + 0.08 * sin(time * 1.4))
+        }
+        for i in 0..<n {
+            let a = (four ? .pi / 4 : .pi / 2) + CGFloat(i) / CGFloat(n) * 2 * .pi + sin(time * 1.4) * 0.05 - droop * 0.3
+            ctx.saveGState()
+            ctx.translateBy(x: c.x, y: c.y)
+            ctx.rotate(by: a)
+            let heart = CGMutablePath()
+            heart.move(to: .zero)
+            heart.addCurve(to: CGPoint(x: 12, y: 0), control1: CGPoint(x: 2, y: 10), control2: CGPoint(x: 15, y: 9))
+            heart.addCurve(to: .zero, control1: CGPoint(x: 15, y: -9), control2: CGPoint(x: 2, y: -10))
+            ctx.setFillColor(color.cgColor); ctx.addPath(heart); ctx.fillPath()
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.6); ctx.addPath(heart); ctx.strokePath()
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.55).cgColor); ctx.setLineWidth(1.2)   // 하얀 V 무늬
+            ctx.move(to: CGPoint(x: 4, y: 3)); ctx.addLine(to: CGPoint(x: 7, y: 0)); ctx.addLine(to: CGPoint(x: 4, y: -3)); ctx.strokePath()
+            if four {   // 잎맥: 가운데 줄기에서 잎 끝 홈까지
+                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.45).cgColor); ctx.setLineWidth(0.8)
+                ctx.move(to: CGPoint(x: 1.5, y: 0)); ctx.addLine(to: CGPoint(x: 11, y: 0)); ctx.strokePath()
+            }
+            ctx.restoreGState()
+        }
+        if four {   // 네잎클로버: 잎 위로 금빛이 번갈아 반짝
+            for (k, (dx, dy)) in [(CGFloat(10), CGFloat(11)), (-11, -8)].enumerated() {
+                let w = sin(time * 0.9 + CGFloat(k) * 2.4)
+                if w > 0.72 { sparkle(ctx, at: CGPoint(x: c.x + dx, y: c.y + dy), r: 5 * (w - 0.72) / 0.28, color: rgb(1, 0.92, 0.45)) }
             }
         }
-        if species == .sprout, growth.fruit > 0 { drawPod(ctx, from: onStem(0.6)) }
-        return PlantShape(tip: tip, top: top, along: onStem)
+    }
+
+    /// 진화한 새싹의 꽃. c 는 꽃 가운데, scale 은 크기
+    func drawBloom(_ ctx: CGContext, _ b: Bloom, at c: CGPoint, scale: CGFloat = 1, sc: Scene, wilt: CGFloat) {
+        let fade: (NSColor) -> NSColor = { $0.blended(withFraction: wilt * 0.55, of: Config.witheredColor) ?? $0 }
+        let spin = sin(time * 0.8) * 0.06
+        let hour = Calendar.current.component(.hour, from: clock())
+        ctx.saveGState()
+        ctx.translateBy(x: c.x, y: c.y)
+        ctx.scaleBy(x: scale, y: scale)
+        let o = CGPoint.zero
+        let prevPot = potStyle
+        potStyle = !drawingIcon
+        defer { potStyle = prevPot }
+        // 전설 꽃은 히든 꽃처럼 저마다의 후광을 두른다 (시들면 옅어진다. 네잎클로버는 잎 둘레에)
+        let aura = 1 - wilt * 0.6, breathe = sin(time * 1.4)
+        switch b {
+        case .rainbow:   // 빛깔이 천천히 바뀌는 무지개빛, 가운데는 하얗게
+            glow(ctx, at: o, radius: 28, color: NSColor(calibratedHue: (time * 0.06).truncatingRemainder(dividingBy: 1), saturation: 0.5, brightness: 1, alpha: 1),
+                 alpha: (0.45 + 0.08 * breathe) * aura)
+            glow(ctx, at: o, radius: 15, color: .white, alpha: 0.5 * aura)
+        case .edelweiss:   // 눈처럼 차가운 흰빛
+            glow(ctx, at: o, radius: 26, color: rgb(0.8, 0.9, 1), alpha: (0.45 + 0.08 * breathe) * aura)
+        case .eveningPrimrose where !(hour >= 18 || hour < 6):   // 낮에 오므려 있어도 달빛이 남아 있다 (밤엔 활짝 피며 더 밝게)
+            glow(ctx, at: CGPoint(x: 0, y: 3), radius: 22, color: rgb(1, 0.95, 0.6), alpha: (0.26 + 0.05 * breathe) * aura)
+        default: break
+        }
+        switch b {
+        case .daisy:
+            let open: CGFloat = sc.sunny && sc.part != .night ? 1.12 : 0.85   // 맑은 날 활짝
+            // 데이지: 길이가 제각각인 가는 흰 꽃잎 두 겹, 끝은 분홍으로 살짝 물든다. 가운데는 봉긋한 노란 단추에 작은 통꽃이 오톨도톨
+            let white = fade(.white), blush = fade(rgb(1, 0.72, 0.8)), cream = fade(rgb(0.96, 0.95, 0.92))
+            func ray(_ n: Int, len L0: CGFloat, w W: CGFloat, rot: CGFloat, base: NSColor) {
+                for i in 0..<n {
+                    let L = L0 * open * (1 - 0.12 * CGFloat((i * 7) % 5) / 4)
+                    ctx.saveGState(); ctx.rotate(by: rot + CGFloat(i) / CGFloat(n) * 2 * .pi)
+                    let p = CGPath(roundedRect: CGRect(x: 2.5, y: -W / 2, width: L, height: W), cornerWidth: W / 2, cornerHeight: W / 2, transform: nil)
+                    ctx.saveGState(); ctx.addPath(p); ctx.clip()
+                    if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [base.cgColor, base.cgColor, blush.cgColor] as CFArray, locations: [0, 0.72, 1]) {
+                        ctx.drawLinearGradient(g, start: CGPoint(x: 2.5, y: 0), end: CGPoint(x: 2.5 + L, y: 0), options: [])
+                    }
+                    ctx.restoreGState()
+                    ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(0.85)); ctx.addPath(p); ctx.strokePath()
+                    ctx.restoreGState()
+                }
+            }
+            ray(16, len: 10.5, w: 3.3, rot: 0.1 + spin, base: cream)
+            ray(14, len: 9.5, w: 3.4, rot: spin, base: white)
+            let button = CGPath(ellipseIn: CGRect(x: -4.8, y: -4.8, width: 9.6, height: 9.6), transform: nil)
+            ctx.saveGState(); ctx.addPath(button); ctx.clip()
+            if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [fade(rgb(1, 0.95, 0.55)).cgColor, fade(rgb(1, 0.8, 0.18)).cgColor, fade(rgb(0.92, 0.6, 0.08)).cgColor] as CFArray, locations: [0, 0.5, 1]) {
+                ctx.drawRadialGradient(g, startCenter: CGPoint(x: -1.4, y: 1.4), startRadius: 0, endCenter: .zero, endRadius: 5, options: [])
+            }
+            ctx.restoreGState()
+            ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(button); ctx.strokePath()
+            for (r, n) in [(CGFloat(3.4), 11), (1.8, 6)] {
+                for i in 0..<n {
+                    let a = CGFloat(i) / CGFloat(n) * 2 * .pi + r
+                    dot(ctx, CGPoint(x: cos(a) * r, y: sin(a) * r), 0.5, fade(rgb(0.84, 0.54, 0.08)), line: false)
+                }
+            }
+        case .tulip:
+            let seed = (growth.born ?? "").unicodeScalars.reduce(growth.generation) { $0 + Int($1.value) }
+            // 꽃잎 여섯이 겹쳐 오므린 컵: 뒤 꽃잎은 진하게, 앞 꽃잎은 밝게, 가운데 결이 한 줄씩
+            let color = fade([rgb(0.92, 0.2, 0.22), rgb(1, 0.8, 0.2), rgb(0.98, 0.55, 0.7)][seed % 3])
+            let deep = color.blended(withFraction: 0.22, of: .black) ?? color
+            let light = color.blended(withFraction: 0.25, of: .white) ?? color
+            func tulipPetal(tip: CGPoint, half: CGFloat, base: CGFloat, fill: NSColor) {
+                let pt = CGMutablePath()
+                pt.move(to: CGPoint(x: -half * 0.55, y: base))
+                pt.addCurve(to: tip, control1: CGPoint(x: -half * 1.3, y: base + 7), control2: CGPoint(x: tip.x - half * 0.7, y: tip.y - 4))
+                pt.addCurve(to: CGPoint(x: half * 0.55, y: base), control1: CGPoint(x: tip.x + half * 0.7, y: tip.y - 4), control2: CGPoint(x: half * 1.3, y: base + 7))
+                pt.addQuadCurve(to: CGPoint(x: -half * 0.55, y: base), control: CGPoint(x: 0, y: base - 3))
+                // 밑동은 짙고 끝으로 갈수록 밝게, 한쪽에 윤기 한 줄
+                ctx.saveGState(); ctx.addPath(pt); ctx.clip()
+                let low = fill.blended(withFraction: 0.2, of: .black) ?? fill, high = fill.blended(withFraction: 0.22, of: .white) ?? fill
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [low.cgColor, fill.cgColor, high.cgColor] as CFArray, locations: [0, 0.5, 1]) {
+                    ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: base), end: tip, options: [.drawsAfterEndLocation])
+                }
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor); ctx.setLineWidth(1.1)
+                ctx.move(to: CGPoint(x: -half * 0.5, y: base + 4)); ctx.addQuadCurve(to: CGPoint(x: tip.x - half * 0.3, y: tip.y - 5), control: CGPoint(x: -half * 0.75, y: (base + tip.y) / 2)); ctx.strokePath()
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.3)); ctx.addPath(pt); ctx.strokePath()
+                ctx.setStrokeColor(deep.withAlphaComponent(0.55).cgColor); ctx.setLineWidth(0.8)
+                ctx.move(to: CGPoint(x: tip.x * 0.2, y: base + 1)); ctx.addLine(to: CGPoint(x: tip.x * 0.8, y: tip.y - 3)); ctx.strokePath()
+            }
+            ctx.saveGState(); ctx.rotate(by: spin * 0.5)
+            ctx.saveGState(); ctx.translateBy(x: -3, y: 0); tulipPetal(tip: CGPoint(x: -1.5, y: 15), half: 5.5, base: -6, fill: deep); ctx.restoreGState()
+            ctx.saveGState(); ctx.translateBy(x: 3, y: 0); tulipPetal(tip: CGPoint(x: 1.5, y: 15), half: 5.5, base: -6, fill: deep); ctx.restoreGState()
+            ctx.saveGState(); ctx.translateBy(x: -4, y: 0); tulipPetal(tip: CGPoint(x: -2.5, y: 13), half: 5, base: -6, fill: color); ctx.restoreGState()
+            ctx.saveGState(); ctx.translateBy(x: 4, y: 0); tulipPetal(tip: CGPoint(x: 2.5, y: 13), half: 5, base: -6, fill: color); ctx.restoreGState()
+            tulipPetal(tip: CGPoint(x: 0, y: 12.5), half: 6.2, base: -6.5, fill: light)
+            ctx.restoreGState()
+        case .cosmos:
+            // 코스모스: 실처럼 가는 깃털 잎 위로 넓은 꽃잎 여덟. 꽃잎 끝은 세 갈래 톱니, 밑동은 짙게 물들고 끝으로 갈수록 옅어진다.
+            // 가운데는 작은 통꽃이 소복한 노란 단추. 빛깔은 화분마다 하나 (분홍·하양·자주), 바람에 하늘하늘 흔들린다
+            let seed = (growth.born ?? "").unicodeScalars.reduce(growth.generation) { $0 + Int($1.value) }
+            let tone = drawingIcon ? 0 : seed % 3
+            let tip = fade([rgb(1, 0.72, 0.86), rgb(1, 0.98, 0.98), rgb(0.9, 0.36, 0.66)][tone])
+            let root = fade([rgb(0.9, 0.36, 0.62), rgb(0.96, 0.7, 0.82), rgb(0.7, 0.14, 0.44)][tone])
+            let vein = fade(rgb(0.78, 0.24, 0.5))
+            // 깃털 잎: 가는 잎줄기에 실 같은 갈래가 어긋나게
+            ctx.setStrokeColor(fade(rgb(0.36, 0.62, 0.28)).cgColor); ctx.setLineWidth(0.9)
+            for (base, dir) in [(CGPoint(x: -2, y: -9), CGFloat(-1)), (CGPoint(x: 2, y: -11), 1)] {
+                let end = CGPoint(x: base.x + dir * 13, y: base.y + 2)
+                ctx.move(to: base); ctx.addQuadCurve(to: end, control: CGPoint(x: base.x + dir * 7, y: base.y - 3)); ctx.strokePath()
+                for k in 1...5 {
+                    let t = CGFloat(k) / 6
+                    let p = CGPoint(x: base.x + dir * 13 * t, y: base.y - 1.6 * sin(t * .pi) + 2 * t)
+                    for sd in [CGFloat(1), -1] {
+                        ctx.move(to: p); ctx.addLine(to: CGPoint(x: p.x + dir * 2.6, y: p.y + sd * (3.2 - t * 1.2))); ctx.strokePath()
+                    }
+                }
+            }
+            let sway = sin(time * 0.9) * 0.07
+            ctx.saveGState(); ctx.rotate(by: sway)
+            for i in 0..<8 {
+                ctx.saveGState(); ctx.rotate(by: CGFloat(i) / 8 * 2 * .pi + spin + 0.2)
+                let L: CGFloat = 13.5, w: CGFloat = 6.6
+                let pt = CGMutablePath()
+                pt.move(to: CGPoint(x: 2, y: 0))
+                pt.addQuadCurve(to: CGPoint(x: L, y: w * 0.5), control: CGPoint(x: L * 0.45, y: w))
+                pt.addLine(to: CGPoint(x: L - 1.6, y: w * 0.22)); pt.addLine(to: CGPoint(x: L + 0.3, y: 0))
+                pt.addLine(to: CGPoint(x: L - 1.6, y: -w * 0.22)); pt.addLine(to: CGPoint(x: L, y: -w * 0.5))
+                pt.addQuadCurve(to: CGPoint(x: 2, y: 0), control: CGPoint(x: L * 0.45, y: -w))
+                ctx.saveGState(); ctx.addPath(pt); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [root.cgColor, tip.cgColor] as CFArray, locations: [0.15, 0.7]) {
+                    ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: L, y: 0), options: [.drawsAfterEndLocation])
+                }
+                ctx.setStrokeColor(vein.withAlphaComponent(0.45).cgColor); fine(ctx, 0.6)
+                for dy in [CGFloat(-1.6), 0, 1.6] { ctx.move(to: CGPoint(x: 3.5, y: dy * 0.4)); ctx.addLine(to: CGPoint(x: L * 0.75, y: dy)); ctx.strokePath() }
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.05)); ctx.addPath(pt); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            dot(ctx, o, 3.9, fade(rgb(0.98, 0.72, 0.12)))
+            for i in 0..<10 {   // 소복한 통꽃
+                let a = CGFloat(i) / 10 * 2 * .pi
+                dot(ctx, CGPoint(x: cos(a) * 2.6, y: sin(a) * 2.6), 0.75, fade(rgb(1, 0.88, 0.3)), line: false)
+            }
+            dot(ctx, CGPoint(x: -0.6, y: 0.6), 1.2, fade(rgb(1, 0.9, 0.45)), line: false)
+            ctx.restoreGState()
+        case .clover, .luckyClover:
+            for i in 0..<7 {   // 하얀 공 꽃
+                let a = CGFloat(i) / 7 * 2 * .pi
+                dot(ctx, CGPoint(x: cos(a) * 4, y: sin(a) * 4 + 1), 2.6, fade(rgb(0.98, 0.97, 0.92)), line: true)
+            }
+            dot(ctx, CGPoint(x: 0, y: 1), 2.4, fade(rgb(0.98, 0.95, 0.85)), line: false)
+        case .dandelion:
+            // 민들레: 끝이 톱니진 가는 혀꽃이 겹겹이 빽빽하고, 뒤로 젖혀진 초록 총포가 비친다.
+            // 도감에선 옆 꽃대에 하얀 홀씨 공이 함께 서고 홀씨 몇 개가 날아간다 (화분에선 열매로 따로 맺힌다)
+            if drawingIcon {
+                // 도감: 꽃이 주인공. 뒤로 작은 홀씨 공이 살짝 겹쳐 서고, 밑동엔 톱니(사자 이빨) 잎이 벌어진다
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.8))
+                ctx.move(to: CGPoint(x: 3, y: -22)); ctx.addQuadCurve(to: CGPoint(x: 15, y: -2), control: CGPoint(x: 13, y: -14)); ctx.strokePath()
+                ctx.setLineWidth(2.2)
+                ctx.move(to: CGPoint(x: 3, y: -22)); ctx.addQuadCurve(to: CGPoint(x: 0, y: -8), control: CGPoint(x: 1, y: -15)); ctx.strokePath()
+                for dir in [CGFloat(-1), 1] {   // 톱니 잎
+                    let leaf = CGMutablePath()
+                    leaf.move(to: CGPoint(x: 3, y: -23))
+                    let L: CGFloat = 17
+                    for k in 0...4 {   // 위쪽 가장자리: 뒤로 젖힌 이빨
+                        let t = CGFloat(k + 1) / 5
+                        let x = 3 + dir * L * t, y = -23 + 7 * t
+                        leaf.addLine(to: CGPoint(x: x - dir * 2.6, y: y + 3.2 - t * 1.4))
+                        leaf.addLine(to: CGPoint(x: x, y: y + 0.6))
+                    }
+                    leaf.addQuadCurve(to: CGPoint(x: 3, y: -23), control: CGPoint(x: 3 + dir * L * 0.55, y: -25))
+                    leaf.closeSubpath()
+                    ctx.setFillColor(rgb(0.44, 0.68, 0.32).cgColor); ctx.addPath(leaf); ctx.fillPath()
+                    ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(leaf); ctx.strokePath()
+                }
+                let puff = CGPoint(x: 15.5, y: 3.5)
+                dot(ctx, puff, 8.6, NSColor(white: 1, alpha: 0.9), line: false)
+                ctx.setStrokeColor(NSColor(white: 0.66, alpha: 0.95).cgColor); fine(ctx, 0.6)
+                for i in 0..<22 {
+                    let a = CGFloat(i) / 22 * 2 * .pi + 0.1
+                    let e = CGPoint(x: puff.x + cos(a) * 8.6, y: puff.y + sin(a) * 8.6)
+                    ctx.move(to: puff); ctx.addLine(to: e); ctx.strokePath()
+                    dot(ctx, e, 1.35, NSColor(white: 1, alpha: 1), line: false)
+                    ctx.setStrokeColor(NSColor(white: 0.66, alpha: 0.95).cgColor); fine(ctx, 0.6)
+                }
+                ctx.setStrokeColor(NSColor(white: 0.55, alpha: 0.9).cgColor); ctx.setLineWidth(0.8)
+                ctx.addPath(CGPath(ellipseIn: CGRect(x: puff.x - 9.6, y: puff.y - 9.6, width: 19.2, height: 19.2), transform: nil)); ctx.strokePath()
+                dot(ctx, puff, 1.8, rgb(0.72, 0.62, 0.4), line: false)
+                let f = CGPoint(x: 26, y: 15)   // 날아가는 홀씨 하나
+                ctx.setStrokeColor(NSColor(white: 0.55, alpha: 0.95).cgColor); fine(ctx, 0.7)
+                ctx.move(to: CGPoint(x: f.x - 1.5, y: f.y - 4)); ctx.addLine(to: f); ctx.strokePath()
+                for j in 0..<6 {
+                    let a = CGFloat(j) / 5 * 2.2 + 0.5
+                    ctx.move(to: f); ctx.addLine(to: CGPoint(x: f.x + cos(a) * 3.4, y: f.y + sin(a) * 3.4)); ctx.strokePath()
+                }
+            }
+            let gold = fade(rgb(1, 0.8, 0.1)), mid = fade(rgb(1, 0.87, 0.24)), core = fade(rgb(0.98, 0.7, 0.06))
+            petalRing(ctx, n: 9, inner: 7, len: 6.5, width: 1.8, rot: 0.2, pointed: true, line: 0.5) { _ in fade(self.rgb(0.42, 0.64, 0.3)) }
+            let seam = fade(rgb(0.84, 0.56, 0.04))   // 혀꽃 사이 금은 갈색 대신 짙은 금빛으로 (꽃이 덜 복슬해 보이게)
+            func ligules(_ n: Int, len L0: CGFloat, w W: CGFloat, rot: CGFloat, _ color: NSColor, outline: Bool = false) {
+                for i in 0..<n {
+                    let L = L0 * (i % 2 == 0 ? 1 : 0.9)   // 길이가 들쭉날쭉해 가장자리가 삐죽하다
+                    ctx.saveGState()
+                    ctx.rotate(by: rot + CGFloat(i) / CGFloat(n) * 2 * .pi)
+                    let p = CGMutablePath()   // 가는 띠 모양, 끝은 다섯 톱니
+                    p.move(to: CGPoint(x: 0.5, y: -W * 0.35))
+                    p.addLine(to: CGPoint(x: L * 0.9, y: -W / 2))
+                    for t in 0...4 {
+                        let y = -W / 2 + W * CGFloat(t) / 4
+                        p.addLine(to: CGPoint(x: t % 2 == 0 ? L * 0.92 : L, y: y))
+                    }
+                    p.addLine(to: CGPoint(x: 0.5, y: W * 0.35))
+                    p.closeSubpath()
+                    if outline {   // 바깥 둘레용: 갈색 테만 굵게 (뒤에 깔고 위에 다시 칠한다)
+                        ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.5)); ctx.addPath(p); ctx.strokePath()
+                    } else {
+                        ctx.setFillColor(color.cgColor); ctx.addPath(p); ctx.fillPath()
+                        ctx.setStrokeColor(seam.cgColor); fine(ctx, 0.5); ctx.addPath(p); ctx.strokePath()
+                    }
+                    ctx.restoreGState()
+                }
+            }
+            ligules(24, len: 12.5, w: 2.6, rot: spin, gold, outline: true)   // 꽃 둘레만 갈색 테
+            ligules(24, len: 12.5, w: 2.6, rot: spin, gold)
+            ligules(18, len: 9.4, w: 2.4, rot: 0.17 + spin, mid)
+            ligules(12, len: 6.2, w: 2.2, rot: 0.05 + spin, gold)
+            ligules(7, len: 3.4, w: 1.8, rot: 0.3 + spin, core)
+        case .pansy:
+            // 팬지: 뒤로 짙은 보라 꽃잎 둘, 양옆에 노란 속이 연보라로 번지는 꽃잎 둘, 아래로 넓은 노란 꽃잎 하나(보라 테두리).
+            // 가운데 짙은 무늬에서 가는 줄이 수염처럼 퍼져 웃는 얼굴처럼 보인다
+            let deepV = fade(rgb(0.3, 0.13, 0.52)), violet = fade(rgb(0.52, 0.32, 0.8)), lilac = fade(rgb(0.7, 0.56, 0.92))
+            let yellow = fade(rgb(1, 0.86, 0.3)), cream = fade(rgb(1, 0.95, 0.62)), blotch = fade(rgb(0.24, 0.1, 0.36))
+            func petal(_ deg: CGFloat, len L: CGFloat, width W: CGFloat, colors: [NSColor], stops: [CGFloat], whiskers: Int) {
+                ctx.saveGState()
+                ctx.rotate(by: deg * .pi / 180 + spin)
+                let p = CGMutablePath()
+                p.move(to: .zero)
+                p.addCurve(to: CGPoint(x: L * 0.92, y: W * 0.55), control1: CGPoint(x: L * 0.12, y: W * 1.05), control2: CGPoint(x: L * 0.72, y: W * 1.05))
+                p.addQuadCurve(to: CGPoint(x: L * 0.95, y: -W * 0.05), control: CGPoint(x: L * 1.12, y: W * 0.3))   // 끝이 살짝 물결
+                p.addQuadCurve(to: CGPoint(x: L * 0.9, y: -W * 0.6), control: CGPoint(x: L * 1.12, y: -W * 0.35))
+                p.addCurve(to: .zero, control1: CGPoint(x: L * 0.7, y: -W * 1.05), control2: CGPoint(x: L * 0.12, y: -W * 1.05))
+                ctx.saveGState(); ctx.addPath(p); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors.map { $0.cgColor } as CFArray, locations: stops) {
+                    ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: L * 1.05, options: [.drawsAfterEndLocation])
+                }
+                ctx.setStrokeColor(blotch.withAlphaComponent(0.75).cgColor); fine(ctx, 0.6)   // 가는 줄무늬
+                for k in 0..<whiskers {
+                    let a = (CGFloat(k) - CGFloat(whiskers - 1) / 2) * 0.32
+                    ctx.move(to: CGPoint(x: 1.2, y: 0)); ctx.addLine(to: CGPoint(x: cos(a) * L * 0.48, y: sin(a) * L * 0.48)); ctx.strokePath()
+                }
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(p); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            for (deg, L) in [(CGFloat(-125), CGFloat(13)), (-55, 12.5)] {   // 꽃 뒤로 둥근 톱니 잎 둘
+                ctx.saveGState(); ctx.rotate(by: deg * .pi / 180)
+                let lf = CGMutablePath()
+                for j in 0...24 {
+                    let t = CGFloat(j) / 24 * 2 * .pi
+                    let saw: CGFloat = j % 2 == 1 && j > 2 && j < 22 && j != 12 ? 0.9 : 1
+                    let pt = CGPoint(x: 4 + L / 2 - L / 2 * cos(t), y: L * 0.32 * sin(t) * saw)
+                    if j == 0 { lf.move(to: pt) } else { lf.addLine(to: pt) }
+                }
+                lf.closeSubpath()
+                fillRadial(ctx, lf, colors: [fade(rgb(0.3, 0.54, 0.26)), fade(rgb(0.46, 0.7, 0.36))], stops: [0.2, 1], center: CGPoint(x: 4, y: 0), radius: L, line: 1, lineColor: Config.leafLine)
+                ctx.restoreGState()
+            }
+            petal(118, len: 12, width: 7.2, colors: [deepV, violet], stops: [0.2, 1], whiskers: 0)            // 뒤 꽃잎 둘
+            petal(62, len: 12, width: 7.2, colors: [deepV, violet], stops: [0.2, 1], whiskers: 0)
+            petal(188, len: 10.5, width: 6.2, colors: [yellow, lilac, violet], stops: [0.25, 0.6, 1], whiskers: 3)   // 옆 꽃잎 둘
+            petal(-8, len: 10.5, width: 6.2, colors: [yellow, lilac, violet], stops: [0.25, 0.6, 1], whiskers: 3)
+            petal(270, len: 12, width: 9, colors: [yellow, cream, yellow, violet], stops: [0.2, 0.45, 0.72, 0.9], whiskers: 5)   // 아래 큰 꽃잎
+            // 가운데 짙은 무늬 (얼굴) + 흰 눈 + 주황 꽃술
+            ctx.setFillColor(blotch.withAlphaComponent(0.9).cgColor)
+            ctx.fillEllipse(in: CGRect(x: -3.6, y: -4.2, width: 7.2, height: 5.6))
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fillEllipse(in: CGRect(x: -1.9, y: -0.9, width: 3.8, height: 2.6))
+            dot(ctx, CGPoint(x: 0, y: -0.6), 0.95, fade(rgb(1, 0.6, 0.15)), line: false)
+        case .rose:
+            // 장미: 톱니 잎 둘 위로, 바깥 꽃잎은 넓게 벌어져 끝이 밝게 젖혀지고, 안쪽 꽃잎은 겹겹이 감싸며
+            // 가운데는 꼭 오므린 속꽃잎이 소용돌이친다. 밑동은 짙고 끝으로 갈수록 밝다
+            let leafG = fade(rgb(0.3, 0.55, 0.26))
+            for (at, rot) in [(CGPoint(x: -7, y: -7), CGFloat(-2.55)), (CGPoint(x: 7, y: -8), -0.6)] {
+                ctx.saveGState(); ctx.translateBy(x: at.x, y: at.y); ctx.rotate(by: rot)
+                let L: CGFloat = 11, W: CGFloat = 4.6
+                let lf = CGMutablePath()
+                for j in 0...24 {
+                    let t = CGFloat(j) / 24 * 2 * .pi
+                    let saw: CGFloat = j % 2 == 1 && j > 2 && j < 22 && j != 12 ? 0.86 : 1
+                    let pt = CGPoint(x: L / 2 - L / 2 * cos(t), y: W * sin(t) * (0.6 + 0.4 * sin(t / 2)) * saw)
+                    if j == 0 { lf.move(to: pt) } else { lf.addLine(to: pt) }
+                }
+                lf.closeSubpath()
+                ctx.setFillColor(leafG.cgColor); ctx.addPath(lf); ctx.fillPath()
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(lf); ctx.strokePath()
+                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.45).cgColor); fine(ctx, 0.6)
+                ctx.move(to: CGPoint(x: 1, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.88, y: 0)); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            let core = fade(rgb(0.56, 0.04, 0.12)), red = fade(rgb(0.86, 0.14, 0.24)), edge = fade(rgb(0.99, 0.46, 0.5))
+            func rosePetal(_ a: CGFloat, inner: CGFloat, len L: CGFloat, w W: CGFloat, dark: CGFloat) {
+                ctx.saveGState(); ctx.rotate(by: a)
+                let p = CGMutablePath()
+                p.move(to: CGPoint(x: inner, y: 0))
+                p.addCurve(to: CGPoint(x: inner + L, y: W * 0.25), control1: CGPoint(x: inner + L * 0.1, y: W), control2: CGPoint(x: inner + L * 0.95, y: W * 1.05))
+                p.addQuadCurve(to: CGPoint(x: inner + L, y: -W * 0.25), control: CGPoint(x: inner + L * 1.12, y: 0))   // 젖혀진 끝
+                p.addCurve(to: CGPoint(x: inner, y: 0), control1: CGPoint(x: inner + L * 0.95, y: -W * 1.05), control2: CGPoint(x: inner + L * 0.1, y: -W))
+                ctx.saveGState(); ctx.addPath(p); ctx.clip()
+                let r2 = red.blended(withFraction: dark, of: .black) ?? red
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [core.cgColor, r2.cgColor, edge.cgColor] as CFArray, locations: [0.1, 0.6, 1]) {
+                    ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: inner + L, options: [.drawsAfterEndLocation])
+                }
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(p); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            for i in 0..<5 { rosePetal(CGFloat(i) / 5 * 2 * .pi + spin, inner: 2, len: 10, w: 6.8, dark: 0) }
+            for i in 0..<4 { rosePetal(0.6 + CGFloat(i) / 4 * 2 * .pi + spin, inner: 0.8, len: 7.2, w: 5.6, dark: 0.1) }
+            // 꼭 오므린 속꽃잎: 짙은 단추 위로 밝은 꽃잎 테가 소용돌이친다
+            dot(ctx, o, 4.4, fade(rgb(0.72, 0.08, 0.18)))
+            let spiral = CGMutablePath()
+            for k in 0...40 {
+                let t = CGFloat(k) / 40
+                let a = 0.4 + t * 2.3 * 2 * .pi + spin
+                let r = 0.5 + t * 3.6
+                let pt = CGPoint(x: cos(a) * r, y: sin(a) * r)
+                if k == 0 { spiral.move(to: pt) } else { spiral.addLine(to: pt) }
+            }
+            ctx.setStrokeColor(rgb(0.4, 0.02, 0.08).cgColor); ctx.setLineWidth(1.5); ctx.addPath(spiral); ctx.strokePath()
+            ctx.setStrokeColor(edge.cgColor); ctx.setLineWidth(potStyle ? 0.9 : 0.7); ctx.addPath(spiral); ctx.strokePath()
+        case .lavender:
+            // 라벤더: 은빛 도는 가는 잎 위로 꽃이삭 셋. 이삭은 마디마다 짙은 보라 꽃받침이 돌려 붙고 끝에 연보라 작은 꽃이 핀다.
+            // 아래 마디는 띄엄띄엄, 위로 갈수록 촘촘하고 가늘어진다. 집중하는 동안 향기가 피어오른다
+            let sage = fade(rgb(0.6, 0.72, 0.58)), calyx = fade(rgb(0.44, 0.28, 0.7)), bloomC = fade(rgb(0.74, 0.6, 0.96))
+            for (dir, end, lift) in [(CGFloat(-1), CGFloat(12), CGFloat(-2)), (-1, 9, 5), (1, 12, -3), (1, 8.5, 4)] {   // 가는 잎: 밑동에서 위로 휘어 벌어진다
+                let tip = CGPoint(x: dir * end, y: -12 + lift + 6)
+                let ctl = CGPoint(x: dir * 2, y: -6 + lift)
+                for (col, w) in [(Config.leafLine, CGFloat(2.4)), (sage, 1.2)] {
+                    ctx.setStrokeColor(col.cgColor); ctx.setLineWidth(w)
+                    ctx.move(to: CGPoint(x: 0, y: -13)); ctx.addQuadCurve(to: tip, control: ctl); ctx.strokePath()
+                }
+            }
+            for (k, (lean, len)) in [(CGFloat(0.28), CGFloat(24)), (-0.02, 30), (-0.4, 22)].enumerated() {
+                ctx.saveGState()
+                ctx.rotate(by: -lean + sin(time * 1.3 + CGFloat(k)) * 0.04)
+                ctx.setStrokeColor(rgb(0.45, 0.58, 0.42).cgColor); ctx.setLineWidth(1.3)
+                ctx.move(to: CGPoint(x: 0, y: -9)); ctx.addLine(to: CGPoint(x: 0, y: len - 4)); ctx.strokePath()
+                var nodes: [(CGFloat, CGFloat)] = [(len * 0.22, 1.05), (len * 0.4, 1.1)]   // 띄엄띄엄 아래 마디
+                for i in 0..<7 { nodes.append((len * 0.52 + CGFloat(i) * len * 0.07, 1.15 - CGFloat(i) * 0.09)) }
+                for (y, s) in nodes {
+                    for (dx, r) in [(CGFloat(-1), CGFloat(0.55)), (1, -0.55), (0, 0)] {
+                        ctx.saveGState(); ctx.translateBy(x: dx * 1.7 * s, y: y); ctx.rotate(by: r)
+                        let cal = CGPath(ellipseIn: CGRect(x: -1.25 * s, y: -0.6, width: 2.5 * s, height: 3.8 * s), transform: nil)
+                        ctx.setFillColor((dx == 0 ? calyx.blended(withFraction: 0.15, of: .white) ?? calyx : calyx).cgColor); ctx.addPath(cal); ctx.fillPath()
+                        ctx.setStrokeColor(Config.potLine.withAlphaComponent(0.55).cgColor); fine(ctx, 0.45); ctx.addPath(cal); ctx.strokePath()
+                        dot(ctx, CGPoint(x: 0, y: 3.4 * s), 0.95 * s, bloomC, line: false)   // 끝에 핀 작은 꽃
+                        ctx.restoreGState()
+                    }
+                }
+                ctx.restoreGState()
+            }
+            if focusEnd != nil {   // 집중하는 동안 향기가 피어오른다
+                for k in 0..<4 {
+                    let ph = (time * 0.35 + CGFloat(k) * 0.25).truncatingRemainder(dividingBy: 1)
+                    dot(ctx, CGPoint(x: sin(ph * 6 + CGFloat(k)) * 7, y: 26 + ph * 30), 1.8,
+                        rgb(0.7, 0.55, 0.95).withAlphaComponent((1 - ph) * 0.85), line: false)
+                }
+            }
+        case .hydrangea:
+            // 수국: 톱니 큰 잎 둘 위로 작은 네잎 꽃이 둥근 공처럼 모인다. 바깥 둘레는 짙고 가운데로 갈수록 밝아
+            // 봉긋한 공처럼 보인다. 파랑에서 보라로 번지고, 비 오는 날엔 빛깔이 짙어지고 꽃 위에 빗방울이 맺힌다
+            let rain = sc.sky == .rain
+            let blue = rain ? rgb(0.3, 0.38, 0.88) : rgb(0.5, 0.64, 0.96)
+            let violet = rain ? rgb(0.55, 0.3, 0.84) : rgb(0.74, 0.58, 0.94)
+            let leafG = fade(rgb(0.4, 0.66, 0.32))
+            for (at, rot) in [(CGPoint(x: -7, y: -6), CGFloat(-2.5)), (CGPoint(x: 7, y: -7), -0.6)] {   // 톱니 큰 잎
+                ctx.saveGState(); ctx.translateBy(x: at.x, y: at.y); ctx.rotate(by: rot)
+                let L: CGFloat = 15, W: CGFloat = 6.4
+                let leaf = CGMutablePath()
+                for j in 0...28 {
+                    let t = CGFloat(j) / 28 * 2 * .pi
+                    let saw: CGFloat = j % 2 == 1 && j > 2 && j < 26 && j != 14 ? 0.86 : 1
+                    let pt = CGPoint(x: L / 2 - L / 2 * cos(t), y: W * sin(t) * (0.55 + 0.45 * sin(t / 2)) * saw)
+                    if j == 0 { leaf.move(to: pt) } else { leaf.addLine(to: pt) }
+                }
+                leaf.closeSubpath()
+                ctx.setFillColor(leafG.cgColor); ctx.addPath(leaf); ctx.fillPath()
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(leaf); ctx.strokePath()
+                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.45).cgColor); fine(ctx, 0.6)
+                ctx.move(to: CGPoint(x: 1, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.9, y: 0)); ctx.strokePath()
+                for k in 1...3 {
+                    let x = L * CGFloat(k) * 0.2
+                    for sd in [CGFloat(1), -1] { ctx.move(to: CGPoint(x: x, y: 0)); ctx.addLine(to: CGPoint(x: x + 3, y: sd * W * 0.6)); ctx.strokePath() }
+                }
+                ctx.restoreGState()
+            }
+            // 꽃 공: 바깥 고리 → 가운데 고리 → 꼭대기 순으로 (뒤에서 앞으로)
+            let ball = CGPoint(x: 0, y: 3)
+            var florets: [(CGPoint, CGFloat, CGFloat)] = []   // 자리, 밝기, 모양 돌림
+            for i in 0..<12 { let a = CGFloat(i) / 12 * 2 * .pi + 0.2; florets.append((CGPoint(x: cos(a) * 10.5, y: sin(a) * 9.5), 0, a)) }
+            for i in 0..<7 { let a = CGFloat(i) / 7 * 2 * .pi + 0.6; florets.append((CGPoint(x: cos(a) * 5.6, y: sin(a) * 5.2 + 0.6), 0.5, a * 1.3)) }
+            florets.append((CGPoint(x: -0.4, y: 1), 1, 0.3))
+            for (i, f) in florets.enumerated() {
+                let mixT = (sin(atan2(f.0.y, f.0.x) - 0.8) + 1) / 2   // 왼쪽 위는 파랑, 오른쪽 아래는 보라
+                let base = blue.blended(withFraction: mixT, of: violet) ?? blue
+                let shade = f.1 >= 1 ? base.blended(withFraction: 0.3, of: .white) ?? base
+                    : f.1 > 0 ? base.blended(withFraction: 0.14, of: .white) ?? base
+                    : base.blended(withFraction: 0.12, of: .black) ?? base
+                let at = CGPoint(x: ball.x + f.0.x, y: ball.y + f.0.y)
+                petalRing(ctx, at: at, n: 4, inner: 0.3, len: 4.1, width: 3.9, rot: f.2 + CGFloat(i) * 0.4, line: 0.55) { _ in fade(shade) }
+                dot(ctx, at, 0.7, fade(rgb(0.98, 0.96, 0.85)), line: false)
+            }
+            if rain {   // 빗방울이 꽃 위에 맺혀 반짝
+                for (k, d) in [CGPoint(x: -5, y: 9), CGPoint(x: 6, y: 6), CGPoint(x: 1, y: -2)].enumerated() {
+                    dot(ctx, CGPoint(x: ball.x + d.x, y: ball.y + d.y), 1.1, NSColor(calibratedRed: 0.85, green: 0.94, blue: 1, alpha: 0.85), line: false)
+                    dot(ctx, CGPoint(x: ball.x + d.x - 0.35, y: ball.y + d.y + 0.35), 0.4, NSColor.white.withAlphaComponent(0.4 + 0.5 * max(0, sin(time * 1.6 + CGFloat(k) * 2))), line: false)
+                }
+            }
+        case .morningGlory:
+            // 나팔꽃: 덩굴손이 말린 덩굴에 하트 잎. 아침엔 깔때기 꽃이 활짝 (가장자리 파랑 → 하얀 목, 다섯 줄 별무늬),
+            // 오후엔 꽃잎이 나선으로 꼬여 오므린다
+            let leafG = fade(rgb(0.44, 0.7, 0.34))
+            func heartLeaf(_ at: CGPoint, _ rot: CGFloat, _ k: CGFloat) {
+                ctx.saveGState(); ctx.translateBy(x: at.x, y: at.y); ctx.rotate(by: rot); ctx.scaleBy(x: k, y: k)
+                let h = CGMutablePath()
+                h.move(to: .zero)
+                h.addCurve(to: CGPoint(x: 0, y: -11), control1: CGPoint(x: -9, y: 5), control2: CGPoint(x: -7, y: -6))
+                h.addCurve(to: .zero, control1: CGPoint(x: 7, y: -6), control2: CGPoint(x: 9, y: 5))
+                ctx.setFillColor(leafG.cgColor); ctx.addPath(h); ctx.fillPath()
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(h); ctx.strokePath()   // 잎은 잎 테두리 색으로
+                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.5).cgColor); fine(ctx, 0.6)
+                ctx.move(to: CGPoint(x: 0, y: -1)); ctx.addLine(to: CGPoint(x: 0, y: -9)); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            // 덩굴손
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.9))
+            let tendril = CGMutablePath()
+            tendril.move(to: CGPoint(x: 4, y: -9))
+            tendril.addCurve(to: CGPoint(x: 15, y: -6), control1: CGPoint(x: 9, y: -12), control2: CGPoint(x: 14, y: -11))
+            tendril.addArc(center: CGPoint(x: 13, y: -5), radius: 2.2, startAngle: 0, endAngle: .pi * 1.6, clockwise: false)
+            ctx.addPath(tendril); ctx.strokePath()
+            heartLeaf(CGPoint(x: -3, y: -8), -0.9 + spin, 1.05)
+            if (5..<13).contains(hour) {   // 아침에 피고 오후엔 오므린다
+                ctx.saveGState(); ctx.rotate(by: spin)
+                let rim = CGMutablePath()
+                let R: CGFloat = 12.5
+                for i in 0...5 {
+                    let a = .pi / 2 + CGFloat(i) / 5 * 2 * .pi
+                    let v = CGPoint(x: cos(a) * R, y: sin(a) * R)
+                    if i == 0 { rim.move(to: v); continue }
+                    let m = a - .pi / 5
+                    rim.addQuadCurve(to: v, control: CGPoint(x: cos(m) * R * 1.14, y: sin(m) * R * 1.14))
+                }
+                rim.closeSubpath()
+                ctx.saveGState(); ctx.addPath(rim); ctx.clip()
+                let colors = [fade(.white), fade(rgb(0.86, 0.84, 1)), fade(rgb(0.45, 0.48, 0.96)), fade(rgb(0.3, 0.3, 0.82))]
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors.map { $0.cgColor } as CFArray, locations: [0, 0.28, 0.62, 1]) {
+                    ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: R * 1.1, options: [.drawsAfterEndLocation])
+                }
+                ctx.restoreGState()
+                petalRing(ctx, n: 5, inner: 2.5, len: 10, width: 1.6, rot: .pi / 2, pointed: true, line: 0) { _ in NSColor.white.withAlphaComponent(0.55) }   // 별무늬
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(rim); ctx.strokePath()
+                dot(ctx, o, 2.4, fade(rgb(1, 0.98, 0.9)), line: false)   // 하얀 목
+                for k in 0..<3 {
+                    let a = CGFloat(k) * 2.1 + 0.4
+                    dot(ctx, CGPoint(x: cos(a) * 0.9, y: sin(a) * 0.9), 0.55, fade(rgb(1, 0.88, 0.4)), line: false)
+                }
+                ctx.restoreGState()
+            } else {
+                // 꼬여 오므린 꽃: 아래 초록 꽃받침에서 위로 가늘어지며, 꽃잎이 나선으로 감긴다
+                let bud = CGMutablePath()
+                bud.move(to: CGPoint(x: -3.2, y: -5))
+                bud.addCurve(to: CGPoint(x: 0.6, y: 13), control1: CGPoint(x: -5, y: 3), control2: CGPoint(x: -1.6, y: 10))
+                bud.addCurve(to: CGPoint(x: 3.2, y: -5), control1: CGPoint(x: 2.6, y: 10), control2: CGPoint(x: 5, y: 3))
+                bud.closeSubpath()
+                ctx.saveGState(); ctx.addPath(bud); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [fade(rgb(0.9, 0.88, 1)).cgColor, fade(rgb(0.5, 0.46, 0.9)).cgColor, fade(rgb(0.36, 0.3, 0.78)).cgColor] as CFArray, locations: [0, 0.4, 1]) {
+                    ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: -5), end: CGPoint(x: 0, y: 13), options: [])
+                }
+                ctx.setStrokeColor(rgb(0.28, 0.22, 0.66).withAlphaComponent(0.6).cgColor); ctx.setLineWidth(0.8)
+                for k in 0..<4 {   // 나선 주름
+                    let y0 = -3 + CGFloat(k) * 4.2
+                    ctx.move(to: CGPoint(x: -5, y: y0)); ctx.addQuadCurve(to: CGPoint(x: 5, y: y0 + 4.5), control: CGPoint(x: 0, y: y0 + 0.6)); ctx.strokePath()
+                }
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(bud); ctx.strokePath()
+                petalRing(ctx, at: CGPoint(x: 0, y: -5), n: 5, inner: 0, len: 4.2, width: 1.6, rot: .pi / 2 + 0.3, pointed: true, line: 0.6) { _ in leafG }   // 꽃받침
+            }
+        case .lilyOfValley:
+            // 은방울꽃: 넓은 잎 한 장 앞으로, 오른쪽으로 휘는 꽃대에 통통한 하얀 종이 줄지어 매달린다.
+            // 종 끝은 여섯 갈래로 살짝 말려 나온다. 시각 알림 뒤 몇 초는 크게 흔들린다
+            let since = chimedAt.map { CGFloat(clock().timeIntervalSince($0)) } ?? 99
+            let ring = since < 6 ? sin(time * 10) * 0.55 * (1 - since / 6) : 0
+            // 넓은 잎 (뒤)
+            let leaf = CGMutablePath()
+            leaf.move(to: CGPoint(x: -1, y: -10))
+            leaf.addCurve(to: CGPoint(x: -6, y: 26), control1: CGPoint(x: -9, y: -2), control2: CGPoint(x: -11, y: 16))
+            leaf.addCurve(to: CGPoint(x: -1, y: -10), control1: CGPoint(x: -1.5, y: 17), control2: CGPoint(x: 2, y: 2))
+            ctx.saveGState(); ctx.addPath(leaf); ctx.clip()
+            if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [fade(rgb(0.34, 0.6, 0.3)).cgColor, fade(rgb(0.5, 0.76, 0.4)).cgColor] as CFArray, locations: [0, 1]) {
+                ctx.drawLinearGradient(g, start: CGPoint(x: -1, y: -10), end: CGPoint(x: -6, y: 26), options: [])
+            }
+            ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.4).cgColor); fine(ctx, 0.6)
+            for dx in [CGFloat(-2.5), 0, 2.5] {   // 나란히맥
+                ctx.move(to: CGPoint(x: -1, y: -9)); ctx.addQuadCurve(to: CGPoint(x: -6, y: 25), control: CGPoint(x: -5 + dx * 1.2, y: 8)); ctx.strokePath()
+            }
+            ctx.restoreGState()
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(leaf); ctx.strokePath()
+            let stalk = CGMutablePath()
+            stalk.move(to: CGPoint(x: 0, y: -4))
+            stalk.addQuadCurve(to: CGPoint(x: 27, y: 6), control: CGPoint(x: 7, y: 31))
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.6)); ctx.addPath(stalk); ctx.strokePath()
+            let bellLine = fade(rgb(0.5, 0.6, 0.44))
+            for (i, t) in [CGFloat(0.4), 0.58, 0.74, 0.88, 0.99].enumerated() {
+                let a = (1 - t) * (1 - t), bq = 2 * (1 - t) * t, cq = t * t
+                let p = CGPoint(x: bq * 7 + cq * 27, y: a * -4 + bq * 31 + cq * 6)
+                ctx.saveGState()
+                ctx.translateBy(x: p.x, y: p.y)
+                ctx.rotate(by: sin(time * 1.6 + CGFloat(i)) * 0.08 + ring)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.9))
+                ctx.move(to: .zero); ctx.addQuadCurve(to: CGPoint(x: 0, y: -4), control: CGPoint(x: 1.4, y: -1.4)); ctx.strokePath()
+                let s = 0.98 - CGFloat(i) * 0.09
+                if i == 4 {   // 맨 끝은 아직 동그란 봉오리
+                    let bp = CGPath(ellipseIn: CGRect(x: -1.9, y: -7.6, width: 3.8, height: 4), transform: nil)
+                    ctx.setFillColor(fade(rgb(0.9, 0.96, 0.84)).cgColor); ctx.addPath(bp); ctx.fillPath()
+                    ctx.setStrokeColor(fade(rgb(0.5, 0.6, 0.44)).cgColor); ctx.setLineWidth(0.9); ctx.addPath(bp); ctx.strokePath()
+                    ctx.restoreGState(); continue
+                }
+                ctx.translateBy(x: 0, y: -4); ctx.scaleBy(x: s, y: s)
+                let bell = CGMutablePath()
+                bell.move(to: CGPoint(x: 0, y: 0.6))
+                bell.addCurve(to: CGPoint(x: -4.4, y: -6.4), control1: CGPoint(x: -3.4, y: 0.6), control2: CGPoint(x: -4.8, y: -3.2))
+                bell.addQuadCurve(to: CGPoint(x: -5.6, y: -9.2), control: CGPoint(x: -4.2, y: -8.6))   // 말린 끝
+                bell.addQuadCurve(to: CGPoint(x: -1.9, y: -8.4), control: CGPoint(x: -3.8, y: -10.2))
+                bell.addQuadCurve(to: CGPoint(x: 1.9, y: -8.4), control: CGPoint(x: 0, y: -10.2))
+                bell.addQuadCurve(to: CGPoint(x: 5.6, y: -9.2), control: CGPoint(x: 3.8, y: -10.2))
+                bell.addQuadCurve(to: CGPoint(x: 4.4, y: -6.4), control: CGPoint(x: 4.2, y: -8.6))
+                bell.addCurve(to: CGPoint(x: 0, y: 0.6), control1: CGPoint(x: 4.8, y: -3.2), control2: CGPoint(x: 3.4, y: 0.6))
+                ctx.saveGState(); ctx.addPath(bell); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [fade(rgb(0.88, 0.94, 0.82)).cgColor, fade(.white).cgColor, fade(rgb(0.97, 0.98, 0.95)).cgColor] as CFArray, locations: [0, 0.45, 1]) {
+                    ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: 0.6), end: CGPoint(x: 0, y: -9.5), options: [])
+                }
+                ctx.setFillColor(NSColor.white.cgColor)   // 볼록한 빛
+                ctx.fillEllipse(in: CGRect(x: -3, y: -5.2, width: 1.6, height: 3.2))
+                ctx.restoreGState()
+                ctx.setStrokeColor(bellLine.cgColor); ctx.setLineWidth(0.95); ctx.addPath(bell); ctx.strokePath()
+                ctx.restoreGState()
+            }
+        case .mugunghwa:
+            // 무궁화: 넓은 꽃잎 다섯이 바람개비처럼 겹친다. 가운데 붉은 단심이 꽃잎으로 번지고 가는 결이 퍼진다.
+            // 흰 암술대가 길게 솟고 끝에 노란 꽃가루와 다섯 갈래 암술머리. 빛깔은 날마다 새 꽃 (분홍·하양·보라)
+            let day = Calendar.current.ordinality(of: .day, in: .year, for: clock()) ?? 0   // 날마다 새 꽃
+            let petal = fade([rgb(0.96, 0.62, 0.78), rgb(0.98, 0.93, 0.95), rgb(0.78, 0.62, 0.92)][day % 3])
+            let light = petal.blended(withFraction: 0.35, of: .white) ?? petal
+            let heart = fade(rgb(0.76, 0.06, 0.22))
+            for i in 0..<5 {
+                ctx.saveGState(); ctx.rotate(by: CGFloat(day) * 0.7 + CGFloat(i) / 5 * 2 * .pi + spin)
+                let L: CGFloat = 13, W: CGFloat = 7.4
+                let pt = CGMutablePath()
+                pt.move(to: CGPoint(x: 0.5, y: -0.6))
+                pt.addCurve(to: CGPoint(x: L, y: W * 0.55), control1: CGPoint(x: L * 0.3, y: -W * 0.4), control2: CGPoint(x: L * 1.05, y: -W * 0.3))
+                pt.addCurve(to: CGPoint(x: 0.5, y: 0.6), control1: CGPoint(x: L * 0.95, y: W * 1.25), control2: CGPoint(x: L * 0.3, y: W * 1.05))
+                pt.closeSubpath()
+                fillRadial(ctx, pt, colors: [heart, heart, petal, light], stops: [0, 0.3, 0.5, 1], radius: L, line: 1.1)
+                ctx.saveGState(); ctx.addPath(pt); ctx.clip()
+                ctx.setStrokeColor(heart.withAlphaComponent(0.3).cgColor); fine(ctx, 0.5)   // 단심에서 퍼지는 결
+                for k in 0..<4 {
+                    let a = -0.15 + CGFloat(k) * 0.24
+                    ctx.move(to: CGPoint(x: 2, y: 0.4)); ctx.addLine(to: CGPoint(x: cos(a) * L * 0.9, y: sin(a) * L * 0.9 + 1)); ctx.strokePath()
+                }
+                ctx.restoreGState()
+                ctx.restoreGState()
+            }
+            // 암술대: 흰 기둥 둘레에 노란 꽃밥, 끝에 붉은 암술머리 다섯
+            ctx.setStrokeColor(rgb(0.98, 0.95, 0.85).cgColor); ctx.setLineWidth(1.6)
+            ctx.move(to: o); ctx.addLine(to: CGPoint(x: 1.6, y: 8)); ctx.strokePath()
+            for k in 0..<6 {
+                let t = 0.35 + CGFloat(k) * 0.1
+                dot(ctx, CGPoint(x: 1.6 * t + (k % 2 == 0 ? -0.9 : 0.9), y: 8 * t), 0.7, rgb(1, 0.88, 0.36), line: false)
+            }
+            for k in 0..<5 {
+                let a = CGFloat(k) / 5 * 2 * .pi
+                dot(ctx, CGPoint(x: 1.6 + cos(a) * 1.1, y: 8.6 + sin(a) * 1.1), 0.6, heart, line: false)
+            }
+        case .camellia:
+            // 동백: 짙은 초록의 반질한 잎 둘 위로, 두툼하고 윤기 나는 붉은 꽃잎이 컵처럼 감싼다.
+            // 가운데엔 노란 수술이 기둥처럼 모여 선다. 눈이 와도 피고, 꽃잎 위에 눈이 얹힌다
+            let gloss = fade(rgb(0.18, 0.42, 0.22))
+            for (at, rot) in [(CGPoint(x: -6, y: -7), CGFloat(-2.5)), (CGPoint(x: 6, y: -8), -0.65)] {
+                ctx.saveGState(); ctx.translateBy(x: at.x, y: at.y); ctx.rotate(by: rot)
+                let lf = CGMutablePath()
+                lf.move(to: .zero)
+                lf.addCurve(to: CGPoint(x: 14, y: 0), control1: CGPoint(x: 3, y: 6), control2: CGPoint(x: 11, y: 5))
+                lf.addCurve(to: .zero, control1: CGPoint(x: 11, y: -5), control2: CGPoint(x: 3, y: -6))
+                fillStroke(ctx, lf, gloss, width: 1)
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor); ctx.setLineWidth(1)   // 윤기
+                ctx.move(to: CGPoint(x: 3, y: 2)); ctx.addQuadCurve(to: CGPoint(x: 10, y: 2.2), control: CGPoint(x: 6.5, y: 3.6)); ctx.strokePath()
+                ctx.setStrokeColor(rgb(0.1, 0.28, 0.14).cgColor); fine(ctx, 0.6)
+                ctx.move(to: CGPoint(x: 1, y: 0)); ctx.addLine(to: CGPoint(x: 12.5, y: 0)); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            let red = fade(rgb(0.88, 0.12, 0.2)), dark = fade(rgb(0.6, 0.04, 0.12)), bright = fade(rgb(0.98, 0.34, 0.38))
+            func thickPetal(_ a: CGFloat, inner: CGFloat, len L: CGFloat, w W: CGFloat, _ base: NSColor) {
+                ctx.saveGState(); ctx.rotate(by: a)
+                let p = CGMutablePath()
+                p.move(to: CGPoint(x: inner, y: 0))
+                p.addCurve(to: CGPoint(x: inner + L, y: 0), control1: CGPoint(x: inner, y: W * 1.1), control2: CGPoint(x: inner + L * 1.05, y: W * 0.9))
+                p.addCurve(to: CGPoint(x: inner, y: 0), control1: CGPoint(x: inner + L * 1.05, y: -W * 0.9), control2: CGPoint(x: inner, y: -W * 1.1))
+                ctx.saveGState(); ctx.addPath(p); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [dark.cgColor, base.cgColor, bright.cgColor] as CFArray, locations: [0, 0.55, 1]) {
+                    ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: inner + L, options: [.drawsAfterEndLocation])
+                }
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.4).cgColor); ctx.setLineWidth(0.9)   // 윤기
+                ctx.move(to: CGPoint(x: inner + L * 0.55, y: W * 0.45)); ctx.addQuadCurve(to: CGPoint(x: inner + L * 0.85, y: -W * 0.1), control: CGPoint(x: inner + L * 0.85, y: W * 0.4)); ctx.strokePath()
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(p); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            for i in 0..<6 { thickPetal(CGFloat(i) / 6 * 2 * .pi + spin, inner: 1.5, len: 10.5, w: 6.4, red) }
+            for i in 0..<5 { thickPetal(0.35 + CGFloat(i) / 5 * 2 * .pi + spin, inner: 0.5, len: 7, w: 5, fade(rgb(0.8, 0.08, 0.16))) }
+            // 노란 수술 기둥: 크림빛 수술대 둥치 위에 꽃밥이 소복
+            dot(ctx, o, 3.6, fade(rgb(1, 0.95, 0.78)))
+            for (r, n) in [(CGFloat(2.6), 9), (1.3, 5)] {
+                for i in 0..<n {
+                    let a = CGFloat(i) / CGFloat(n) * 2 * .pi + r
+                    dot(ctx, CGPoint(x: cos(a) * r, y: sin(a) * r + 0.6), 0.85, fade(rgb(1, 0.82, 0.18)), line: false)
+                }
+            }
+            dot(ctx, CGPoint(x: 0, y: 0.6), 0.8, fade(rgb(1, 0.86, 0.3)), line: false)
+            if sc.sky == .snow || sc.snowCover {   // 눈이 와도 핀다: 꽃잎 위에 눈
+                let cap = CGPath(ellipseIn: CGRect(x: -7, y: 8, width: 14, height: 4.5), transform: nil)
+                ctx.setFillColor(NSColor.white.cgColor); ctx.addPath(cap); ctx.fillPath()
+            }
+        case .strawberry:
+            // 딸기꽃: 꽃잎 사이로 초록 꽃받침 끝이 뾰족이, 동그란 흰 꽃잎 다섯, 가운데 노란 암술 단추를 수술이 둘러싼다.
+            // 도감에선 톱니 세 잎과 옆 꽃자루에 매달린 빨간 딸기가 함께 선다 (화분에선 열매로 따로 맺힌다)
+            if drawingIcon {
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(2))
+                // 도감: 꽃이 주인공. 바로 아래 오른쪽에 통통한 딸기가 매달리고, 왼쪽에 톱니 세 잎이 받친다
+                ctx.move(to: CGPoint(x: 0, y: -24)); ctx.addQuadCurve(to: CGPoint(x: 0, y: -4), control: CGPoint(x: -2, y: -14)); ctx.strokePath()
+                ctx.move(to: CGPoint(x: 0, y: -24)); ctx.addQuadCurve(to: CGPoint(x: 11, y: -4), control: CGPoint(x: 10, y: -16)); ctx.strokePath()
+                ctx.move(to: CGPoint(x: 0, y: -24)); ctx.addQuadCurve(to: CGPoint(x: -10, y: -13), control: CGPoint(x: -8, y: -22)); ctx.strokePath()
+                // 톱니 세 잎
+                for (k, deg) in [CGFloat(150), 95, 40].enumerated() {
+                    let a = deg * .pi / 180
+                    ctx.saveGState(); ctx.translateBy(x: -10, y: -13); ctx.rotate(by: a)
+                    let L: CGFloat = k == 1 ? 11 : 9.5, W: CGFloat = k == 1 ? 5 : 4.4
+                    let leaf = CGMutablePath()
+                    for j in 0...24 {
+                        let t = CGFloat(j) / 24 * 2 * .pi
+                        let saw: CGFloat = (j % 2 == 0 || j < 3 || j > 21) ? 1 : 0.84
+                        let pt = CGPoint(x: L / 2 + L / 2 * cos(t + .pi) * -1 * saw, y: W * sin(t) * saw)
+                        if j == 0 { leaf.move(to: pt) } else { leaf.addLine(to: pt) }
+                    }
+                    leaf.closeSubpath()
+                    fillStroke(ctx, leaf, fade(rgb(0.4, 0.66, 0.3)), width: 0.9)
+                    ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.5).cgColor); fine(ctx, 0.6)
+                    ctx.move(to: CGPoint(x: 1, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.85, y: 0)); ctx.strokePath()
+                    ctx.restoreGState()
+                }
+            }
+            petalRing(ctx, n: 5, inner: 2, len: 6.5, width: 3, rot: .pi / 5 + spin, pointed: true, line: 0.8) { _ in fade(self.rgb(0.45, 0.66, 0.36)) }
+            petalRing(ctx, n: 5, inner: 1, len: 8.4, width: 8.4, rot: spin) { _ in fade(.white) }
+            for i in 0..<10 {
+                let a = CGFloat(i) / 10 * 2 * .pi + spin
+                dot(ctx, CGPoint(x: cos(a) * 4.2, y: sin(a) * 4.2), 0.8, fade(rgb(0.95, 0.75, 0.2)), line: false)
+            }
+            dot(ctx, o, 3, fade(rgb(0.82, 0.86, 0.36)))
+            for (x, y) in [(-1.0, 0.8), (1.0, 0.6), (0.0, -1.0), (-0.9, -0.8), (1.1, -0.9), (0.0, 1.6)] {
+                dot(ctx, CGPoint(x: x, y: y), 0.35, fade(rgb(0.6, 0.66, 0.2)), line: false)
+            }
+            if drawingIcon {   // 딸기는 꽃 앞에 겹쳐 매단다
+                // 매달린 딸기 (끝이 아래로)
+                let bc = CGPoint(x: 12, y: -12)
+                let berry = CGMutablePath()
+                berry.move(to: CGPoint(x: bc.x - 7, y: bc.y + 5))
+                berry.addQuadCurve(to: CGPoint(x: bc.x, y: bc.y - 10), control: CGPoint(x: bc.x - 7.5, y: bc.y - 5))
+                berry.addQuadCurve(to: CGPoint(x: bc.x + 7, y: bc.y + 5), control: CGPoint(x: bc.x + 7.5, y: bc.y - 5))
+                berry.addQuadCurve(to: CGPoint(x: bc.x - 7, y: bc.y + 5), control: CGPoint(x: bc.x, y: bc.y + 8.5))
+                ctx.saveGState(); ctx.addPath(berry); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [fade(rgb(1, 0.42, 0.4)).cgColor, fade(rgb(0.9, 0.14, 0.2)).cgColor] as CFArray, locations: [0, 1]) {
+                    ctx.drawRadialGradient(g, startCenter: CGPoint(x: bc.x - 2.5, y: bc.y + 1), startRadius: 0, endCenter: CGPoint(x: bc.x, y: bc.y - 2), endRadius: 11, options: [.drawsAfterEndLocation])
+                }
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(berry); ctx.strokePath()
+                for (x, y) in [(-3.5, 1.5), (0.0, 2.0), (3.5, 1.5), (-2.0, -2.5), (2.0, -2.5), (0.0, -6.0), (-4.5, -1.0), (4.5, -1.0)] {
+                    dot(ctx, CGPoint(x: bc.x + x, y: bc.y + y), 0.6, rgb(1, 0.9, 0.5), line: false)
+                }
+                petalRing(ctx, at: CGPoint(x: bc.x, y: bc.y + 5.5), n: 5, inner: 0, len: 5, width: 1.8, rot: 0.3, pointed: true, line: 0.6) { _ in fade(self.rgb(0.36, 0.62, 0.3)) }
+            }
+        case .eveningPrimrose:
+            if hour >= 18 || hour < 6 {   // 밤에만 핀다: 끝이 오목한 하트 꽃잎 넷, 가운데 열십자 암술, 달빛처럼 은은히 빛난다
+                glow(ctx, at: o, radius: 28, color: rgb(1, 0.95, 0.55), alpha: (0.5 + 0.1 * sin(time * 1.5)) * aura)
+                let lemon = fade(rgb(1, 0.95, 0.56)), heart = fade(rgb(1, 0.84, 0.3))
+                for i in 0..<4 {
+                    ctx.saveGState(); ctx.rotate(by: .pi / 4 + CGFloat(i) * .pi / 2 + spin)
+                    let petal = CGMutablePath()
+                    petal.move(to: CGPoint(x: 1, y: 0))
+                    petal.addCurve(to: CGPoint(x: 13.4, y: 3.6), control1: CGPoint(x: 3, y: 8), control2: CGPoint(x: 11.5, y: 9.6))
+                    petal.addQuadCurve(to: CGPoint(x: 11.4, y: 0), control: CGPoint(x: 13.6, y: 0.8))   // 끝이 오목
+                    petal.addQuadCurve(to: CGPoint(x: 13.4, y: -3.6), control: CGPoint(x: 13.6, y: -0.8))
+                    petal.addCurve(to: CGPoint(x: 1, y: 0), control1: CGPoint(x: 11.5, y: -9.6), control2: CGPoint(x: 3, y: -8))
+                    ctx.saveGState(); ctx.addPath(petal); ctx.clip()
+                    if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [heart.cgColor, lemon.cgColor] as CFArray, locations: [0.05, 0.6]) {
+                        ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 14, options: [])
+                    }
+                    ctx.restoreGState()
+                    ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.2)); ctx.addPath(petal); ctx.strokePath()
+                    ctx.setStrokeColor(heart.withAlphaComponent(0.7).cgColor); ctx.setLineWidth(0.6)   // 가는 꽃잎 줄무늬 (마음에 들어 한 달맞이꽃은 화분에서도 그대로)
+                    for dy in [CGFloat(-3.2), 0, 3.2] { ctx.move(to: CGPoint(x: 3, y: dy * 0.3)); ctx.addLine(to: CGPoint(x: 9.5, y: dy)); ctx.strokePath() }
+                    ctx.restoreGState()
+                }
+                ctx.setStrokeColor(fade(rgb(0.93, 0.78, 0.3)).cgColor); ctx.setLineWidth(0.7)   // 수술 여덟
+                for i in 0..<8 {
+                    let a = CGFloat(i) / 8 * 2 * .pi + 0.2
+                    let tip = CGPoint(x: cos(a) * 4.6, y: sin(a) * 4.6)
+                    ctx.move(to: .zero); ctx.addLine(to: tip); ctx.strokePath()
+                    dot(ctx, tip, 0.7, fade(rgb(0.9, 0.66, 0.2)), line: false)
+                }
+                ctx.setStrokeColor(fade(rgb(0.99, 0.97, 0.8)).cgColor); ctx.setLineWidth(1.3)   // 열십자 암술머리
+                for i in 0..<4 {
+                    let a = CGFloat(i) * .pi / 2 + 0.3
+                    ctx.move(to: .zero); ctx.addLine(to: CGPoint(x: cos(a) * 3.6, y: sin(a) * 3.6)); ctx.strokePath()
+                }
+                dot(ctx, o, 1.1, fade(rgb(0.99, 0.97, 0.8)), line: false)
+            } else {
+                // 낮: 노란 꽃잎이 꼬인 채 오므린 길쭉한 꽃봉오리를 붉은 기 도는 초록 꽃받침이 감싸고, 곁에 희미한 낮달이 떠 있다 (밤을 기다린다)
+                let moonAt = CGPoint(x: 14, y: 15 + sin(time * 0.7) * 1.2)
+                glow(ctx, at: moonAt, radius: 10, color: rgb(1, 0.96, 0.7), alpha: 0.5 * aura)
+                let moon = CGMutablePath()
+                moon.addArc(center: moonAt, radius: 5.4, startAngle: .pi * 0.35, endAngle: .pi * 1.65, clockwise: false)
+                moon.addArc(center: CGPoint(x: moonAt.x - 2.6, y: moonAt.y + 0.7), radius: 4.2, startAngle: .pi * 1.55, endAngle: .pi * 0.45, clockwise: true)
+                moon.closeSubpath()
+                ctx.setFillColor(rgb(1, 0.95, 0.66).withAlphaComponent(aura).cgColor); ctx.addPath(moon); ctx.fillPath()
+                ctx.setStrokeColor(rgb(0.78, 0.64, 0.3).withAlphaComponent(aura).cgColor); ctx.setLineWidth(0.9); ctx.addPath(moon); ctx.strokePath()
+
+                ctx.saveGState(); ctx.rotate(by: spin * 1.5); ctx.scaleBy(x: 1.2, y: 1.2)
+                // 꽃잎 꼬투리: 아래는 통통, 위로 뾰족
+                let bud = CGMutablePath()
+                bud.move(to: CGPoint(x: 0, y: -5))
+                bud.addCurve(to: CGPoint(x: 0.6, y: 15), control1: CGPoint(x: 6.2, y: -1), control2: CGPoint(x: 3.4, y: 10))
+                bud.addCurve(to: CGPoint(x: 0, y: -5), control1: CGPoint(x: -3, y: 10), control2: CGPoint(x: -6.2, y: -1))
+                ctx.saveGState(); ctx.addPath(bud); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [fade(rgb(0.96, 0.78, 0.22)).cgColor, fade(rgb(1, 0.94, 0.55)).cgColor] as CFArray, locations: [0, 1]) {
+                    ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: -5), end: CGPoint(x: 0, y: 15), options: [])
+                }
+                // 꼬인 꽃잎 결: 비스듬한 나선 줄
+                ctx.setStrokeColor(fade(rgb(0.86, 0.62, 0.12)).withAlphaComponent(0.8).cgColor); ctx.setLineWidth(0.8)
+                for k in 0..<4 {
+                    let y0 = -3 + CGFloat(k) * 4.5
+                    ctx.move(to: CGPoint(x: -5, y: y0)); ctx.addQuadCurve(to: CGPoint(x: 5, y: y0 + 5.5), control: CGPoint(x: 0, y: y0 + 1)); ctx.strokePath()
+                }
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(bud); ctx.strokePath()
+                // 꽃받침 둘: 아래쪽을 감싸 올라가고 가장자리가 붉다
+                for side in [CGFloat(-1), 1] {
+                    let sep = CGMutablePath()
+                    sep.move(to: CGPoint(x: 0, y: -6))
+                    sep.addCurve(to: CGPoint(x: side * 1.6, y: 9), control1: CGPoint(x: side * 6.4, y: -2), control2: CGPoint(x: side * 4.6, y: 6))
+                    sep.addCurve(to: CGPoint(x: side * 0.4, y: -6), control1: CGPoint(x: side * 2.4, y: 4), control2: CGPoint(x: side * 2, y: -2))
+                    fillStroke(ctx, sep, fade(rgb(0.55, 0.72, 0.36)), width: 1)
+                    ctx.setStrokeColor(fade(rgb(0.84, 0.36, 0.3)).withAlphaComponent(0.75).cgColor); ctx.setLineWidth(0.8)
+                    ctx.move(to: CGPoint(x: side * 3.6, y: 0)); ctx.addQuadCurve(to: CGPoint(x: side * 1.8, y: 8.2), control: CGPoint(x: side * 4, y: 5)); ctx.strokePath()
+                }
+                // 꽃받침 아래 통 (씨방)
+                let tube = CGPath(roundedRect: CGRect(x: -1.8, y: -9, width: 3.6, height: 4.5), cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
+                fillStroke(ctx, tube, fade(rgb(0.5, 0.68, 0.34)), width: 1)
+                ctx.restoreGState()
+            }
+        case .rainbow:
+            // 무지개꽃: 꽃 뒤로 작은 무지개가 걸리고, 꽃잎마다 안쪽은 진주빛, 끝으로 갈수록 무지갯빛이 번져
+            // 이웃 꽃잎 빛깔로 물든다. 빛깔은 천천히 돌며 흐르고, 가운데 진주가 반짝인다
+            ctx.setLineWidth(1.7)
+            for k in 0..<7 {
+                let r = 21 - CGFloat(k) * 1.6
+                ctx.setStrokeColor(fade(NSColor(calibratedHue: CGFloat(k) / 7 * 0.8, saturation: 0.55, brightness: 1, alpha: 1)).withAlphaComponent(0.55 * aura).cgColor)
+                ctx.addArc(center: CGPoint(x: 0, y: -2), radius: r, startAngle: .pi * 0.12, endAngle: .pi * 0.88, clockwise: false); ctx.strokePath()
+            }
+            let flow = time * 0.05
+            func hue(_ h: CGFloat, _ sat: CGFloat = 0.6) -> NSColor {
+                fade(NSColor(calibratedHue: (h + flow).truncatingRemainder(dividingBy: 1), saturation: sat, brightness: 1, alpha: 1))
+            }
+            for i in 0..<7 {
+                ctx.saveGState(); ctx.rotate(by: CGFloat(i) / 7 * 2 * .pi + spin)
+                let L: CGFloat = 12.5, W: CGFloat = 4.6
+                let pt = CGMutablePath()
+                pt.move(to: CGPoint(x: 2, y: 0))
+                pt.addCurve(to: CGPoint(x: L, y: 0), control1: CGPoint(x: L * 0.3, y: W * 1.2), control2: CGPoint(x: L * 1.02, y: W))
+                pt.addCurve(to: CGPoint(x: 2, y: 0), control1: CGPoint(x: L * 1.02, y: -W), control2: CGPoint(x: L * 0.3, y: -W * 1.2))
+                let h0 = CGFloat(i) / 7
+                ctx.saveGState(); ctx.addPath(pt); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [fade(rgb(1, 0.98, 0.96)).cgColor, hue(h0, 0.35).cgColor, hue(h0).cgColor, hue(h0 + 1 / 14, 0.7).cgColor] as CFArray, locations: [0, 0.3, 0.7, 1]) {
+                    ctx.drawLinearGradient(g, start: CGPoint(x: 2, y: 0), end: CGPoint(x: L, y: 0), options: [])
+                }
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.55).cgColor); ctx.setLineWidth(0.9)   // 진주빛 윤
+                ctx.move(to: CGPoint(x: 4, y: W * 0.35)); ctx.addQuadCurve(to: CGPoint(x: L * 0.8, y: W * 0.3), control: CGPoint(x: L * 0.5, y: W * 0.75)); ctx.strokePath()
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(pt); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            let pearl = CGPath(ellipseIn: CGRect(x: -3.8, y: -3.8, width: 7.6, height: 7.6), transform: nil)
+            fillRadial(ctx, pearl, colors: [.white, fade(rgb(0.95, 0.93, 1)), hue(0.6, 0.15)], stops: [0, 0.5, 1], center: CGPoint(x: -1.2, y: 1.2), radius: 5, line: 1)
+            sparkle(ctx, at: CGPoint(x: -1, y: 1), r: 1.6 + 0.6 * sin(time * 2.4), color: rgb(1, 0.96, 0.75))
+        case .forsythia:
+            // 가지 셋이 휘어 오르고, 가지마다 네 갈래 노란 꽃이 다닥다닥
+            let yellow = fade(rgb(1, 0.82, 0.12)), twig = rgb(0.52, 0.4, 0.22)
+            let start = CGPoint(x: 0, y: -6)
+            for (k, end) in [CGPoint(x: -15, y: 16), CGPoint(x: 14, y: 19), CGPoint(x: 1, y: 26)].enumerated() {
+                let ctrl = CGPoint(x: end.x * 0.2, y: end.y * 0.6)
+                ctx.setStrokeColor(twig.cgColor); ctx.setLineWidth(1.6)
+                ctx.move(to: start); ctx.addQuadCurve(to: end, control: ctrl); ctx.strokePath()
+                // 가지 끝에 막 돋는 연두 새잎 한 쌍
+                for sd in [CGFloat(-1), 1] {
+                    ctx.saveGState(); ctx.translateBy(x: end.x, y: end.y); ctx.rotate(by: atan2(end.y - ctrl.y, end.x - ctrl.x) + sd * 0.6)
+                    let lf = CGMutablePath()
+                    lf.move(to: .zero); lf.addQuadCurve(to: CGPoint(x: 4.6, y: 0), control: CGPoint(x: 2.3, y: 1.8)); lf.addQuadCurve(to: .zero, control: CGPoint(x: 2.3, y: -1.8))
+                    ctx.setFillColor(fade(rgb(0.62, 0.82, 0.38)).cgColor); ctx.addPath(lf); ctx.fillPath()
+                    ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.6)); ctx.addPath(lf); ctx.strokePath()
+                    ctx.restoreGState()
+                }
+                for t in [CGFloat(0.42), 0.7, 0.97] {
+                    let u = 1 - t
+                    let p = CGPoint(x: u * u * start.x + 2 * u * t * ctrl.x + t * t * end.x, y: u * u * start.y + 2 * u * t * ctrl.y + t * t * end.y)
+                    for j in 0..<4 {   // 네 갈래 꽃잎: 밑동은 짙은 금빛, 끝으로 갈수록 밝고 살짝 비틀린다
+                        ctx.saveGState(); ctx.translateBy(x: p.x, y: p.y); ctx.rotate(by: CGFloat(k) + t * 3 + spin + CGFloat(j) * .pi / 2)
+                        let pt = CGMutablePath()
+                        pt.move(to: CGPoint(x: 0.5, y: 0))
+                        pt.addCurve(to: CGPoint(x: 6, y: 0.6), control1: CGPoint(x: 2, y: 2.8), control2: CGPoint(x: 5.2, y: 2.6))
+                        pt.addCurve(to: CGPoint(x: 0.5, y: 0), control1: CGPoint(x: 6, y: -1.2), control2: CGPoint(x: 2.4, y: -2.2))
+                        fillRadial(ctx, pt, colors: [fade(rgb(0.96, 0.62, 0.06)), yellow, fade(rgb(1, 0.92, 0.42))], stops: [0, 0.4, 1], radius: 6, line: 0.8)
+                        ctx.restoreGState()
+                    }
+                    dot(ctx, p, 1.1, fade(rgb(0.9, 0.56, 0.08)), line: false)
+                }
+            }
+        case .azalea:
+            // 진달래: 깔때기 모양으로 벌어진 분홍 꽃 둘. 꽃잎 다섯은 끝이 둥글고 살짝 물결지며, 안쪽(목)이 짙다.
+            // 윗꽃잎에 진한 점무늬, 긴 수술이 위로 휘어 나온다
+            let pink = fade(rgb(0.95, 0.5, 0.76)), light = fade(rgb(1, 0.74, 0.88)), throat = fade(rgb(0.84, 0.24, 0.56)), deep = fade(rgb(0.72, 0.16, 0.46))
+            for (c2, s2) in [(CGPoint(x: -9, y: -5), CGFloat(0.7)), (CGPoint(x: 2, y: 2), CGFloat(1))] {
+                ctx.saveGState(); ctx.translateBy(x: c2.x, y: c2.y); ctx.scaleBy(x: s2, y: s2)
+                for i in 0..<5 {
+                    ctx.saveGState(); ctx.rotate(by: .pi / 2 + CGFloat(i) / 5 * 2 * .pi + spin)
+                    let L: CGFloat = 11, W: CGFloat = 6.6
+                    let pt = CGMutablePath()
+                    pt.move(to: CGPoint(x: 0.5, y: 0))
+                    pt.addCurve(to: CGPoint(x: L, y: W * 0.3), control1: CGPoint(x: L * 0.3, y: W * 0.95), control2: CGPoint(x: L * 0.95, y: W * 1.05))
+                    pt.addQuadCurve(to: CGPoint(x: L * 0.98, y: -W * 0.3), control: CGPoint(x: L * 1.12, y: 0))
+                    pt.addCurve(to: CGPoint(x: 0.5, y: 0), control1: CGPoint(x: L * 0.95, y: -W * 1.05), control2: CGPoint(x: L * 0.3, y: -W * 0.95))
+                    ctx.saveGState(); ctx.addPath(pt); ctx.clip()
+                    if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [throat.cgColor, pink.cgColor, light.cgColor] as CFArray, locations: [0.05, 0.45, 1]) {
+                        ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: L, options: [.drawsAfterEndLocation])
+                    }
+                    ctx.setStrokeColor(throat.withAlphaComponent(0.35).cgColor); fine(ctx, 0.5)   // 꽃잎 결
+                    ctx.move(to: CGPoint(x: 2, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.85, y: 0)); ctx.strokePath()
+                    if i == 0 {   // 윗꽃잎 점무늬
+                        for (x, y) in [(3.2, 0.0), (4.4, 1.4), (4.4, -1.4), (5.8, 0.4), (5.6, -2.2), (3.4, 2.0)] {
+                            ctx.setFillColor(deep.cgColor); ctx.fillEllipse(in: CGRect(x: x - 0.55, y: y - 0.55, width: 1.1, height: 1.1))
+                        }
+                    }
+                    ctx.restoreGState()
+                    ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(pt); ctx.strokePath()
+                    ctx.restoreGState()
+                }
+                ctx.setStrokeColor(deep.cgColor); ctx.setLineWidth(0.8)
+                for i in 0..<5 {
+                    let e = CGPoint(x: -7 + CGFloat(i) * 3.5, y: 14 - CGFloat(abs(i - 2)) * 1.8)
+                    ctx.move(to: .zero); ctx.addQuadCurve(to: e, control: CGPoint(x: e.x * 0.2, y: e.y * 0.75)); ctx.strokePath()
+                    dot(ctx, e, 1, fade(rgb(0.55, 0.15, 0.35)), line: false)
+                }
+                ctx.restoreGState()
+            }
+        case .mossRose:
+            // 채송화: 통통한 바늘 잎(끝이 발그레) 위로 비단 같은 꽃잎 다섯이 핀다. 꽃잎 끝은 살짝 파이고,
+            // 가운데는 옅게 바래며 노란 수술이 소복하다. 해가 나면 열리고 흐리거나 밤이면 꼬여 닫힌다. 빛깔은 화분마다 하나
+            let seed = (growth.born ?? "").unicodeScalars.reduce(growth.generation) { $0 + Int($1.value) }
+            let color = fade([rgb(0.95, 0.25, 0.55), rgb(1, 0.5, 0.14), rgb(1, 0.82, 0.22)][seed % 3])
+            let open = sc.sunny && (sc.part == .morning || sc.part == .day)
+            // 다육질 바늘 잎
+            for (k, deg) in [CGFloat(-175), -150, -125, -100, -78, -55, -30, -5].enumerated() {   // 꽃 아래로 삐져나오게
+                let a = deg * .pi / 180, L: CGFloat = k % 2 == 0 ? 11 : 9
+                ctx.saveGState(); ctx.translateBy(x: 1, y: -9); ctx.rotate(by: a)
+                let nd = CGMutablePath()
+                nd.move(to: CGPoint(x: 0, y: -1.1))
+                nd.addQuadCurve(to: CGPoint(x: L, y: 0), control: CGPoint(x: L * 0.7, y: -1.9))
+                nd.addQuadCurve(to: CGPoint(x: 0, y: 1.1), control: CGPoint(x: L * 0.7, y: 1.9))
+                ctx.saveGState(); ctx.addPath(nd); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [fade(rgb(0.42, 0.68, 0.3)).cgColor, fade(rgb(0.55, 0.74, 0.34)).cgColor, fade(rgb(0.82, 0.42, 0.38)).cgColor] as CFArray, locations: [0, 0.7, 1]) {
+                    ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: L, y: 0), options: [])
+                }
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.7)); ctx.addPath(nd); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            let pale = color.blended(withFraction: 0.5, of: .white) ?? color
+            for (c2, s2) in [(CGPoint(x: 9, y: -5), CGFloat(0.62)), (CGPoint.zero, CGFloat(1))] {
+                ctx.saveGState(); ctx.translateBy(x: c2.x, y: c2.y); ctx.scaleBy(x: s2, y: s2)
+                if open {
+                    for i in 0..<5 {
+                        ctx.saveGState(); ctx.rotate(by: .pi / 2 + CGFloat(i) / 5 * 2 * .pi + spin)
+                        let L: CGFloat = 10.5, W: CGFloat = 6.4
+                        let pt = CGMutablePath()
+                        pt.move(to: CGPoint(x: 0.5, y: 0))
+                        pt.addCurve(to: CGPoint(x: L, y: W * 0.4), control1: CGPoint(x: L * 0.25, y: W * 1.05), control2: CGPoint(x: L * 0.85, y: W * 1.05))
+                        pt.addQuadCurve(to: CGPoint(x: L * 0.86, y: 0), control: CGPoint(x: L * 1.02, y: W * 0.1))   // 끝이 살짝 파인다
+                        pt.addQuadCurve(to: CGPoint(x: L, y: -W * 0.4), control: CGPoint(x: L * 1.02, y: -W * 0.1))
+                        pt.addCurve(to: CGPoint(x: 0.5, y: 0), control1: CGPoint(x: L * 0.85, y: -W * 1.05), control2: CGPoint(x: L * 0.25, y: -W * 1.05))
+                        ctx.saveGState(); ctx.addPath(pt); ctx.clip()
+                        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [pale.cgColor, color.cgColor] as CFArray, locations: [0.15, 0.7]) {
+                            ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: L, options: [.drawsAfterEndLocation])
+                        }
+                        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor); fine(ctx, 0.5)   // 비단결
+                        for dy in [CGFloat(-2), 0, 2] { ctx.move(to: CGPoint(x: 3, y: dy * 0.4)); ctx.addLine(to: CGPoint(x: L * 0.8, y: dy)); ctx.strokePath() }
+                        ctx.restoreGState()
+                        ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(pt); ctx.strokePath()
+                        ctx.restoreGState()
+                    }
+                    for i in 0..<12 {   // 소복한 수술
+                        let a = CGFloat(i) / 12 * 2 * .pi
+                        let r: CGFloat = i % 2 == 0 ? 2.7 : 2
+                        dot(ctx, CGPoint(x: cos(a) * r, y: sin(a) * r), 0.75, fade(rgb(1, 0.86, 0.22)), line: false)
+                    }
+                    dot(ctx, o, 1.2, fade(rgb(0.95, 0.75, 0.2)), line: false)
+                } else {
+                    // 꼬여 닫힌 봉오리
+                    let bud = CGMutablePath()
+                    bud.move(to: CGPoint(x: -3.6, y: -3))
+                    bud.addCurve(to: CGPoint(x: 0.8, y: 9), control1: CGPoint(x: -5.5, y: 3), control2: CGPoint(x: -2, y: 7.5))
+                    bud.addCurve(to: CGPoint(x: 3.6, y: -3), control1: CGPoint(x: 3, y: 7.5), control2: CGPoint(x: 5.5, y: 3))
+                    bud.closeSubpath()
+                    fillStroke(ctx, bud, color, width: 1.1)
+                    ctx.setStrokeColor(pale.withAlphaComponent(0.8).cgColor); ctx.setLineWidth(0.8)
+                    for k in 0..<3 {
+                        let y0 = -1 + CGFloat(k) * 3.2
+                        ctx.move(to: CGPoint(x: -4, y: y0)); ctx.addQuadCurve(to: CGPoint(x: 3.5, y: y0 + 3.4), control: CGPoint(x: 0, y: y0 + 0.4)); ctx.strokePath()
+                    }
+                    petalRing(ctx, at: CGPoint(x: 0, y: -3), n: 2, inner: 0, len: 3.6, width: 2, rot: -0.6, pointed: true, line: 0.6) { _ in fade(self.rgb(0.45, 0.68, 0.32)) }
+                }
+                ctx.restoreGState()
+            }
+        case .babysBreath:
+            // 안개꽃: 가는 꽃대가 두세 번씩 갈라지며 부채처럼 퍼지고, 가지 끝마다 아주 작은 하얀 꽃(다섯 잎)과 봉오리가 구름처럼 모인다
+            let twig = fade(rgb(0.5, 0.64, 0.44))
+            var tips: [CGPoint] = []
+            func branch(_ from: CGPoint, _ ang: CGFloat, _ len: CGFloat, _ depth: Int, _ seed: Int) {
+                let to = CGPoint(x: from.x + cos(ang) * len, y: from.y + sin(ang) * len)
+                ctx.setStrokeColor(twig.cgColor); ctx.setLineWidth(depth == 0 ? 1.1 : 0.7)
+                ctx.move(to: from); ctx.addLine(to: to); ctx.strokePath()
+                if depth >= 2 { tips.append(to); return }
+                let spread: CGFloat = depth == 0 ? 0.5 : 0.62
+                for (k, d) in [-spread, spread * 0.15, spread].enumerated() where !(depth == 1 && k == 1 && seed % 2 == 0) {
+                    branch(to, ang + d, len * 0.62, depth + 1, seed * 3 + k)
+                }
+            }
+            for (k, (a, len)) in [(CGFloat(2.35), CGFloat(9)), (1.85, 12), (1.3, 11.5), (0.8, 8.5)].enumerated() { branch(CGPoint(x: 0, y: -6), a, len, 0, k + 1) }
+            for (i, p) in tips.enumerated() {
+                let r: CGFloat = 1.9
+                for j in 0..<5 {   // 다섯 잎
+                    let a = CGFloat(j) / 5 * 2 * .pi + CGFloat(i)
+                    ctx.setFillColor(fade(.white).cgColor)
+                    ctx.fillEllipse(in: CGRect(x: p.x + cos(a) * r * 0.6 - r * 0.55, y: p.y + sin(a) * r * 0.6 - r * 0.55, width: r * 1.1, height: r * 1.1))
+                }
+                ctx.setStrokeColor(rgb(0.72, 0.74, 0.7).withAlphaComponent(0.8).cgColor); fine(ctx, 0.4)
+                ctx.addPath(CGPath(ellipseIn: CGRect(x: p.x - r * 1.15, y: p.y - r * 1.15, width: r * 2.3, height: r * 2.3), transform: nil)); ctx.strokePath()
+                dot(ctx, p, 0.45, fade(rgb(0.86, 0.84, 0.62)), line: false)
+                if i % 3 == 1 {   // 곁에 맺힌 봉오리
+                    dot(ctx, CGPoint(x: p.x + 2.4, y: p.y + 1.6), 0.9, fade(rgb(0.92, 0.96, 0.86)), line: false)
+                }
+            }
+        case .chrysanthemum:
+            // 국화: 안으로 오목하게 말린 숟가락 꽃잎이 겹겹이 모여 공처럼 봉긋하다. 바깥은 밝은 금빛, 안으로 갈수록 짙은 주황,
+            // 꽃잎마다 가운데 홈이 지고 끝이 둥글게 말린다
+            func spoon(_ n: Int, inner: CGFloat, len L: CGFloat, w W: CGFloat, rot: CGFloat, _ base: NSColor, _ tip: NSColor) {
+                for i in 0..<n {
+                    ctx.saveGState(); ctx.rotate(by: rot + CGFloat(i) / CGFloat(n) * 2 * .pi)
+                    let p = CGMutablePath()
+                    p.move(to: CGPoint(x: inner, y: 0))
+                    p.addCurve(to: CGPoint(x: inner + L, y: 0), control1: CGPoint(x: inner + L * 0.35, y: W * 0.62), control2: CGPoint(x: inner + L * 1.02, y: W * 0.7))
+                    p.addCurve(to: CGPoint(x: inner, y: 0), control1: CGPoint(x: inner + L * 1.02, y: -W * 0.7), control2: CGPoint(x: inner + L * 0.35, y: -W * 0.62))
+                    ctx.saveGState(); ctx.addPath(p); ctx.clip()
+                    if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [base.cgColor, tip.cgColor] as CFArray, locations: [0.1, 0.9]) {
+                        ctx.drawLinearGradient(g, start: CGPoint(x: inner, y: 0), end: CGPoint(x: inner + L, y: 0), options: [])
+                    }
+                    ctx.setStrokeColor(base.withAlphaComponent(0.8).cgColor); fine(ctx, 0.6)   // 가운데 홈
+                    ctx.move(to: CGPoint(x: inner + 1, y: 0)); ctx.addLine(to: CGPoint(x: inner + L * 0.72, y: 0)); ctx.strokePath()
+                    ctx.restoreGState()
+                    ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(0.7)); ctx.addPath(p); ctx.strokePath()
+                    ctx.restoreGState()
+                }
+            }
+            spoon(20, inner: 3.5, len: 10.5, w: 3.2, rot: spin, fade(rgb(0.95, 0.62, 0.1)), fade(rgb(1, 0.86, 0.36)))
+            spoon(16, inner: 2.5, len: 8, w: 3.1, rot: 0.16 + spin, fade(rgb(0.93, 0.56, 0.08)), fade(rgb(1, 0.8, 0.28)))
+            spoon(12, inner: 1.5, len: 5.6, w: 2.9, rot: 0.05 + spin, fade(rgb(0.9, 0.48, 0.06)), fade(rgb(1, 0.72, 0.2)))
+            spoon(7, inner: 0.4, len: 3.4, w: 2.5, rot: 0.4 + spin, fade(rgb(0.86, 0.42, 0.05)), fade(rgb(0.98, 0.64, 0.14)))
+            dot(ctx, o, 1.1, fade(rgb(0.78, 0.36, 0.04)), line: false)
+        case .daffodil:
+            // 고개를 살짝 숙인 꽃: 연노랑 꽃잎 여섯, 가운데 주름진 진노랑 나팔
+            ctx.saveGState(); ctx.rotate(by: -0.35 + spin)
+            for i in 0..<6 {   // 꽃잎: 밑동은 크림빛, 끝으로 갈수록 연노랑, 가운데 결 한 줄
+                ctx.saveGState(); ctx.rotate(by: .pi / 2 + CGFloat(i) / 6 * 2 * .pi)
+                let p = CGMutablePath()
+                p.move(to: CGPoint(x: 1, y: 0))
+                p.addQuadCurve(to: CGPoint(x: 12, y: 0), control: CGPoint(x: 6.5, y: 7))
+                p.addQuadCurve(to: CGPoint(x: 1, y: 0), control: CGPoint(x: 6.5, y: -7))
+                fillRadial(ctx, p, colors: [fade(rgb(1, 0.98, 0.86)), fade(rgb(0.99, 0.94, 0.62)), fade(rgb(0.98, 0.88, 0.46))], stops: [0, 0.55, 1], radius: 12, line: 1.6)
+                ctx.setStrokeColor(rgb(0.9, 0.8, 0.4).withAlphaComponent(0.6).cgColor); fine(ctx, 0.6)
+                ctx.move(to: CGPoint(x: 3, y: 0)); ctx.addLine(to: CGPoint(x: 9.5, y: 0)); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            // 가운데 나팔: 가장자리가 주름진 진노랑 컵, 안쪽은 깊어 보이게 진하게, 수술 셋
+            let rim = CGMutablePath()
+            for k in 0...20 {
+                let a = CGFloat(k) / 20 * 2 * .pi
+                let r: CGFloat = k % 2 == 0 ? 6 : 5.1
+                let pt = CGPoint(x: cos(a) * r, y: sin(a) * r)
+                if k == 0 { rim.move(to: pt) } else { rim.addLine(to: pt) }
+            }
+            rim.closeSubpath()
+            fillRadial(ctx, rim, colors: [fade(rgb(0.9, 0.46, 0.06)), fade(rgb(1, 0.66, 0.1)), fade(rgb(1, 0.82, 0.3))], stops: [0, 0.6, 1], radius: 6.2, line: 1.1)   // 나팔: 깊은 안쪽 → 밝은 주름 테
+            dot(ctx, o, 3.9, fade(rgb(1, 0.6, 0.1)), line: false)
+            dot(ctx, CGPoint(x: 0.4, y: -0.3), 2.6, fade(rgb(0.86, 0.44, 0.06)), line: false)
+            for a in [CGFloat(0.6), 2.6, 4.6] { dot(ctx, CGPoint(x: cos(a) * 1.3, y: sin(a) * 1.3), 0.6, fade(rgb(1, 0.92, 0.55)), line: false) }
+            ctx.restoreGState()
+        case .balsam:
+            // 봉숭아: 곧은 줄기에 톱니진 가는 잎이 어긋나고, 잎겨드랑이마다 꽃이 짧은 꽃자루에 매달린다.
+            // 꽃은 둥근 고깔(윗꽃잎) 아래로 넓은 날개 꽃잎 둘이 하트처럼 벌어지고, 목은 하얗다. 뒤로 꿀주머니 꽁지가 말린다
+            let colors = [fade(rgb(0.93, 0.22, 0.38)), fade(rgb(0.98, 0.5, 0.62)), fade(rgb(0.86, 0.16, 0.3))]
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(2.6))
+            ctx.move(to: CGPoint(x: 0, y: -8)); ctx.addLine(to: CGPoint(x: 0, y: 15)); ctx.strokePath()
+            ctx.setStrokeColor(fade(rgb(0.55, 0.75, 0.4)).cgColor); ctx.setLineWidth(1.4)
+            ctx.move(to: CGPoint(x: 0, y: -8)); ctx.addLine(to: CGPoint(x: 0, y: 15)); ctx.strokePath()
+            for (node, deg, L) in [(CGPoint(x: 0, y: -6), CGFloat(-28), CGFloat(13)), (CGPoint(x: 0, y: 6), 205, 12), (CGPoint(x: 0, y: 14), 28, 9)] {   // 톱니진 가는 잎
+                ctx.saveGState(); ctx.translateBy(x: node.x, y: node.y); ctx.rotate(by: deg * .pi / 180)
+                let W: CGFloat = L * 0.2
+                let lf = CGMutablePath()
+                for j in 0...22 {
+                    let t = CGFloat(j) / 22 * 2 * .pi
+                    let saw: CGFloat = j % 2 == 1 && j > 2 && j < 20 && j != 11 ? 0.8 : 1
+                    let pt = CGPoint(x: L / 2 - L / 2 * cos(t), y: W * sin(t) * (0.55 + 0.45 * sin(t / 2)) * saw)
+                    if j == 0 { lf.move(to: pt) } else { lf.addLine(to: pt) }
+                }
+                lf.closeSubpath()
+                ctx.setFillColor(fade(rgb(0.42, 0.68, 0.32)).cgColor); ctx.addPath(lf); ctx.fillPath()
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.9)); ctx.addPath(lf); ctx.strokePath()
+                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.4).cgColor); fine(ctx, 0.5)
+                ctx.move(to: CGPoint(x: 1, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.85, y: 0)); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            for (i, (node, at)) in [(CGPoint(x: 0, y: -2), CGPoint(x: -8, y: -3)), (CGPoint(x: 0, y: 3), CGPoint(x: 8.5, y: 1)), (CGPoint(x: 0, y: 12), CGPoint(x: -4, y: 12.5))].enumerated() {
+                let col = colors[i], side: CGFloat = at.x < 0 ? -1 : 1
+                let deep = col.blended(withFraction: 0.25, of: .black) ?? col, pale = col.blended(withFraction: 0.4, of: .white) ?? col
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.9))   // 꽃자루
+                ctx.move(to: node); ctx.addQuadCurve(to: CGPoint(x: at.x - side * 1.5, y: at.y + 3), control: CGPoint(x: (node.x + at.x) / 2, y: node.y + 3)); ctx.strokePath()
+                ctx.saveGState(); ctx.translateBy(x: at.x, y: at.y); ctx.rotate(by: side * -0.15 + spin); ctx.scaleBy(x: i == 2 ? 0.85 : 1, y: i == 2 ? 0.85 : 1)
+                let spur = CGMutablePath()   // 꿀주머니 꽁지
+                spur.move(to: CGPoint(x: -side * 1, y: 3.5)); spur.addQuadCurve(to: CGPoint(x: -side * 6.5, y: 6.4), control: CGPoint(x: -side * 5.5, y: 3))
+                spur.addQuadCurve(to: CGPoint(x: -side * 5, y: 8), control: CGPoint(x: -side * 7.4, y: 8.4))
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(2.4)); ctx.addPath(spur); ctx.strokePath()
+                ctx.setStrokeColor(deep.cgColor); ctx.setLineWidth(1.2); ctx.addPath(spur); ctx.strokePath()
+                // 고깔 윗꽃잎
+                let hood = CGMutablePath()
+                hood.move(to: CGPoint(x: -4.2, y: 0.5))
+                hood.addCurve(to: CGPoint(x: 4.2, y: 0.5), control1: CGPoint(x: -4.6, y: 6.8), control2: CGPoint(x: 4.6, y: 6.8))
+                hood.closeSubpath()
+                fillRadial(ctx, hood, colors: [col, deep], stops: [0.2, 1], center: CGPoint(x: -1, y: 3.5), radius: 6, line: 1)
+                // 하트처럼 벌어진 날개 꽃잎 둘
+                for sx in [CGFloat(-1), 1] {
+                    let wing = CGMutablePath()
+                    wing.move(to: CGPoint(x: 0, y: 0.8))
+                    wing.addCurve(to: CGPoint(x: sx * 1, y: -8.2), control1: CGPoint(x: sx * 7.8, y: 2.4), control2: CGPoint(x: sx * 7.4, y: -6.8))
+                    wing.addQuadCurve(to: CGPoint(x: 0, y: 0.8), control: CGPoint(x: sx * 0.2, y: -4))
+                    fillRadial(ctx, wing, colors: [pale, col, deep], stops: [0, 0.5, 1], center: CGPoint(x: 0, y: -0.5), radius: 9, line: 1)
+                    ctx.setStrokeColor(deep.withAlphaComponent(0.45).cgColor); fine(ctx, 0.5)   // 꽃잎 결
+                    ctx.move(to: CGPoint(x: sx * 0.6, y: -0.5)); ctx.addQuadCurve(to: CGPoint(x: sx * 3.6, y: -6.4), control: CGPoint(x: sx * 3.6, y: -1.6)); ctx.strokePath()
+                }
+                dot(ctx, CGPoint(x: 0, y: 0.2), 1.6, fade(rgb(1, 0.94, 0.9)), line: false)   // 하얀 목
+                dot(ctx, CGPoint(x: 0, y: 0.1), 0.6, fade(rgb(0.95, 0.72, 0.25)), line: false)
+                ctx.restoreGState()
+            }
+        case .forgetMeNot:
+            let blue = fade(rgb(0.45, 0.65, 0.98))
+            let spots = [CGPoint(x: 0, y: 2), CGPoint(x: -8, y: -2), CGPoint(x: 8, y: 0), CGPoint(x: -4, y: 9),
+                         CGPoint(x: 5, y: 9), CGPoint(x: -11, y: 6), CGPoint(x: 11, y: 7)]
+            for (i, p) in spots.enumerated() {
+                let s2: CGFloat = i == 0 ? 1 : 0.8
+                petalRing(ctx, at: p, n: 5, inner: 0.6, len: 4.4 * s2, width: 4.4 * s2, rot: CGFloat(i) * 0.7 + spin, line: 0.7) { _ in blue }
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [NSColor.white.withAlphaComponent(0.7).cgColor, NSColor.white.withAlphaComponent(0).cgColor] as CFArray, locations: [0.3, 1]) {
+                    ctx.drawRadialGradient(g, startCenter: p, startRadius: 0, endCenter: p, endRadius: 3.6 * s2, options: [])   // 가운데로 갈수록 하얗게
+                }
+                dot(ctx, p, 1.5 * s2, fade(rgb(1, 0.96, 0.75)), line: false)
+                dot(ctx, p, 0.7 * s2, fade(rgb(1, 0.75, 0.2)), line: false)
+            }
+            for (q, r) in [(CGPoint(x: 13, y: 12), CGFloat(1.6)), (CGPoint(x: 10.6, y: 14), 1.2), (CGPoint(x: 14.4, y: 9.2), 1.1)] {   // 말린 끝의 분홍 봉오리
+                dot(ctx, q, r, fade(rgb(0.92, 0.58, 0.78)))
+            }
+        case .lotus:
+            // 둥근 연잎 위에 핀다. 비 오면 잎 위로 물방울이 굴러간다
+            let pad = CGPath(ellipseIn: CGRect(x: -17, y: -12, width: 34, height: 9), transform: nil)
+            fillRadial(ctx, pad, colors: [fade(rgb(0.5, 0.76, 0.44)), fade(rgb(0.32, 0.58, 0.32))], stops: [0, 1], center: CGPoint(x: 0, y: -7.5), radius: 17, line: 1.3)
+            ctx.setStrokeColor(rgb(0.25, 0.48, 0.27).cgColor); ctx.setLineWidth(0.8)
+            for x in [CGFloat(-10), -4, 4, 10] { ctx.move(to: CGPoint(x: 0, y: -7.5)); ctx.addLine(to: CGPoint(x: x, y: -10.5)); ctx.strokePath() }
+            if sc.rainy {
+                let roll = (time * 0.4).truncatingRemainder(dividingBy: 1)
+                dot(ctx, CGPoint(x: -13 + roll * 26, y: -7), 1.7, rgb(0.78, 0.92, 1))
+            }
+            let pale = fade(rgb(0.99, 0.84, 0.9)), pink = fade(rgb(0.94, 0.48, 0.66))
+            for (a, len) in [(CGFloat(-1.15), CGFloat(15)), (1.15, 15), (-0.65, 18), (0.65, 18), (-0.25, 20), (0.25, 20), (0, 21)] {
+                ctx.saveGState(); ctx.translateBy(x: 0, y: -6); ctx.rotate(by: a)
+                let pt = CGMutablePath()
+                pt.move(to: .zero)
+                pt.addQuadCurve(to: CGPoint(x: 0, y: len), control: CGPoint(x: 8, y: len * 0.45))
+                pt.addQuadCurve(to: .zero, control: CGPoint(x: -8, y: len * 0.45))
+                ctx.saveGState(); ctx.addPath(pt); ctx.clip()   // 밑동은 하얗고 끝으로 갈수록 분홍이 번진다
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [fade(rgb(1, 0.97, 0.97)).cgColor, pale.cgColor, pink.cgColor] as CFArray, locations: [0, 0.45, 0.95]) {
+                    ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: 0, y: len), options: [])
+                }
+                ctx.setStrokeColor(pink.withAlphaComponent(0.35).cgColor); fine(ctx, 0.5)   // 꽃잎 결
+                for dx in [CGFloat(-1.6), 0, 1.6] { ctx.move(to: CGPoint(x: dx * 0.3, y: 1)); ctx.addLine(to: CGPoint(x: dx, y: len * 0.85)); ctx.strokePath() }
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(pt); ctx.strokePath()
+                ctx.restoreGState()
+            }
+        case .peony:
+            // 모란: 가장자리가 물결치는 큰 꽃잎이 세 겹으로 넉넉히 펼쳐진다. 밑동은 진분홍, 끝으로 갈수록 연해지고,
+            // 가운데엔 금빛 수술이 소복하다
+            let crease = fade(rgb(0.72, 0.2, 0.42))   // 안쪽 겹은 갈색 대신 짙은 분홍 테로 (덜 답답하게)
+            func ruffled(_ n: Int, R: CGFloat, half: CGFloat, rot: CGFloat, base: NSColor, edge: NSColor, line: CGFloat, lineColor: NSColor = Config.potLine) {
+                for i in 0..<n {
+                    let a0 = rot + CGFloat(i) / CGFloat(n) * 2 * .pi + spin
+                    let p = CGMutablePath()
+                    p.move(to: CGPoint(x: cos(a0) * 1.2, y: sin(a0) * 1.2))
+                    let m = 20
+                    for k in 0...m {
+                        let t = CGFloat(k) / CGFloat(m)
+                        let a = a0 - half + 2 * half * t
+                        let r = R * (0.84 + 0.16 * sin(t * .pi)) * (1 + 0.035 * sin(t * 2 * 2 * .pi + CGFloat(i)))   // 완만한 물결 가장자리
+                        p.addLine(to: CGPoint(x: cos(a) * r, y: sin(a) * r))
+                    }
+                    p.closeSubpath()
+                    fillRadial(ctx, p, colors: [base, base, edge], stops: [0, 0.3, 1], radius: R, line: line, lineColor: lineColor)
+                }
+            }
+            ruffled(7, R: 13.5, half: 0.56, rot: 0.1, base: fade(rgb(0.82, 0.22, 0.48)), edge: fade(rgb(0.98, 0.6, 0.76)), line: 1)
+            ruffled(6, R: 10.5, half: 0.62, rot: 0.55, base: fade(rgb(0.86, 0.28, 0.54)), edge: fade(rgb(1, 0.7, 0.84)), line: 0.8, lineColor: crease)
+            ruffled(5, R: 7.4, half: 0.7, rot: 1.0, base: fade(rgb(0.9, 0.38, 0.6)), edge: fade(rgb(1, 0.82, 0.9)), line: 0.7, lineColor: crease)
+            for (r, n) in [(CGFloat(3.2), 13), (2, 8)] {   // 금빛 수술
+                for i in 0..<n {
+                    let a = CGFloat(i) / CGFloat(n) * 2 * .pi + r
+                    dot(ctx, CGPoint(x: cos(a) * r, y: sin(a) * r), 0.85, fade(rgb(1, 0.82, 0.24)), line: false)
+                }
+            }
+            dot(ctx, o, 1.4, fade(rgb(0.96, 0.62, 0.7)), line: false)   // 가운데 암술
+        case .carnation:
+            // 카네이션: 가늘고 긴 초록 꽃받침 통 위로, 끝이 톱니처럼 잘게 갈라진 주름 꽃잎이 겹겹이 소복하게 솟는다
+            let calyx = CGMutablePath()
+            calyx.move(to: CGPoint(x: -2.6, y: -12))
+            calyx.addLine(to: CGPoint(x: -3.6, y: -2)); calyx.addLine(to: CGPoint(x: -2.4, y: -0.2)); calyx.addLine(to: CGPoint(x: -1.2, y: -2))
+            calyx.addLine(to: CGPoint(x: 0, y: -0.2)); calyx.addLine(to: CGPoint(x: 1.2, y: -2)); calyx.addLine(to: CGPoint(x: 2.4, y: -0.2))
+            calyx.addLine(to: CGPoint(x: 3.6, y: -2)); calyx.addLine(to: CGPoint(x: 2.6, y: -12)); calyx.closeSubpath()
+            ctx.saveGState(); ctx.addPath(calyx); ctx.clip()   // 꽃받침 통: 가운데가 밝아 둥글게 보인다
+            if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [fade(rgb(0.36, 0.56, 0.34)).cgColor, fade(rgb(0.56, 0.76, 0.5)).cgColor, fade(rgb(0.36, 0.56, 0.34)).cgColor] as CFArray, locations: [0, 0.45, 1]) {
+                ctx.drawLinearGradient(g, start: CGPoint(x: -3.6, y: 0), end: CGPoint(x: 3.6, y: 0), options: [])
+            }
+            ctx.restoreGState()
+            ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(calyx); ctx.strokePath()
+            ctx.setStrokeColor(rgb(0.36, 0.54, 0.34).cgColor); fine(ctx, 0.6)
+            for x in [CGFloat(-1.2), 1.2] { ctx.move(to: CGPoint(x: x * 0.8, y: -11)); ctx.addLine(to: CGPoint(x: x, y: -3)); ctx.strokePath() }
+            for side in [CGFloat(-1), 1] {   // 밑동의 작은 턱잎
+                let br = CGMutablePath()
+                br.move(to: CGPoint(x: side * 2.4, y: -11)); br.addQuadCurve(to: CGPoint(x: side * 5.4, y: -9), control: CGPoint(x: side * 4.4, y: -11.6))
+                br.addQuadCurve(to: CGPoint(x: side * 2.6, y: -9.4), control: CGPoint(x: side * 4, y: -9.2))
+                fillStroke(ctx, br, fade(rgb(0.46, 0.66, 0.42)), width: 0.8)
+            }
+            // 꽃잎: 끝이 잘게 갈라진 부채꼴 꽃잎들이 꽃받침 끝에서 겹겹이 펼쳐져 둥근 송이가 된다
+            func fringed(_ a: CGFloat, spread: CGFloat, r: CGFloat, base: CGPoint, color: NSColor) {
+                let p = CGMutablePath()
+                p.move(to: base)
+                let n = 9
+                for t in 0...n {
+                    let aa = a - spread / 2 + spread * CGFloat(t) / CGFloat(n)
+                    let rr = r * (t % 2 == 0 ? 1 : 0.86)
+                    p.addLine(to: CGPoint(x: base.x + cos(aa) * rr, y: base.y + sin(aa) * rr))
+                }
+                p.closeSubpath()
+                let deep = color.blended(withFraction: 0.25, of: .black) ?? color, tip = color.blended(withFraction: 0.35, of: .white) ?? color
+                fillRadial(ctx, p, colors: [fade(deep), fade(color), fade(tip)], stops: [0, 0.55, 1], center: base, radius: r, line: 0.7)   // 밑동 짙고 톱니 끝은 밝게
+            }
+            let back = rgb(0.84, 0.16, 0.3), midC = rgb(0.92, 0.27, 0.4), front = rgb(0.97, 0.4, 0.52)
+            for k in 0..<6 { fringed(0.35 + CGFloat(k) / 5 * (.pi - 0.7), spread: 0.72, r: 12, base: CGPoint(x: 0, y: -1.5), color: back) }
+            for k in 0..<5 { fringed(0.6 + CGFloat(k) / 4 * (.pi - 1.2), spread: 0.75, r: 10, base: CGPoint(x: 0, y: 0.5), color: midC) }
+            for k in 0..<3 { fringed(.pi / 2 - 0.6 + CGFloat(k) * 0.6, spread: 0.8, r: 7.5, base: CGPoint(x: 0, y: 2.5), color: front) }
+        case .edelweiss:
+            // 에델바이스: 솜털 덮인 두툼한 별 모양 포엽 (가운데는 눈처럼 희고 끝은 회녹빛), 가운데 크림빛 꽃머리가 송이송이.
+            // 아래로 보송한 회녹 잎 둘. 눈 오면 솜털이 반짝인다
+            let felt = fade(rgb(0.99, 0.99, 0.97)), sage = fade(rgb(0.72, 0.8, 0.68)), edge = fade(rgb(0.5, 0.58, 0.48))
+            for dir in [CGFloat(-1), 1] {   // 보송한 잎
+                ctx.saveGState(); ctx.translateBy(x: 0, y: -12); ctx.rotate(by: dir > 0 ? -0.35 : .pi + 0.35)
+                let lf = CGMutablePath()
+                lf.move(to: .zero)
+                lf.addQuadCurve(to: CGPoint(x: 12, y: 0), control: CGPoint(x: 6, y: 3.4))
+                lf.addQuadCurve(to: .zero, control: CGPoint(x: 6, y: -3.4))
+                ctx.setFillColor(sage.cgColor); ctx.addPath(lf); ctx.fillPath()
+                ctx.setStrokeColor(edge.cgColor); ctx.setLineWidth(0.9); ctx.addPath(lf); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            let lens: [CGFloat] = [17, 13.5, 16, 12.5, 17.5, 13, 15.5, 12, 14.5]
+            for (i, L) in lens.enumerated() {
+                let a = CGFloat(i) / CGFloat(lens.count) * 2 * .pi + spin + .pi / 2
+                ctx.saveGState(); ctx.rotate(by: a)
+                let w: CGFloat = 3.6 + L * 0.07
+                let bract = CGMutablePath()
+                bract.move(to: CGPoint(x: 2, y: 0))
+                bract.addCurve(to: CGPoint(x: L, y: 0), control1: CGPoint(x: L * 0.3, y: w * 1.3), control2: CGPoint(x: L * 0.75, y: w * 0.9))
+                bract.addCurve(to: CGPoint(x: 2, y: 0), control1: CGPoint(x: L * 0.75, y: -w * 0.9), control2: CGPoint(x: L * 0.3, y: -w * 1.3))
+                ctx.saveGState(); ctx.addPath(bract); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [felt.cgColor, felt.cgColor, sage.cgColor] as CFArray, locations: [0, 0.5, 1]) {
+                    ctx.drawLinearGradient(g, start: CGPoint(x: 2, y: 0), end: CGPoint(x: L, y: 0), options: [])
+                }
+                ctx.setFillColor(NSColor(white: 0.86, alpha: 0.6).cgColor)   // 솜털 결 (옅은 그늘 점)
+                for j in 0..<6 { ctx.fillEllipse(in: CGRect(x: 3.6 + CGFloat(j) * L * 0.13, y: (j % 2 == 0 ? 0.7 : -1.7), width: 1, height: 1)) }
+                ctx.restoreGState()
+                ctx.setStrokeColor(edge.cgColor); ctx.setLineWidth(1); ctx.addPath(bract); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            let heads: [(CGFloat, CGFloat)] = [(0, 0), (-3.4, 2.1), (3.4, 1.9), (-2.3, -3), (2.6, -2.8), (0, 3.8), (-4, -0.6), (4, -0.8)]
+            for (x, y) in heads {   // 작은 꽃머리: 크림빛 단추에 오톨도톨한 점
+                dot(ctx, CGPoint(x: x, y: y), 2.3, fade(rgb(0.96, 0.88, 0.52)))
+                dot(ctx, CGPoint(x: x - 0.7, y: y + 0.5), 0.5, fade(rgb(0.72, 0.58, 0.24)), line: false)
+                dot(ctx, CGPoint(x: x + 0.7, y: y - 0.4), 0.5, fade(rgb(0.72, 0.58, 0.24)), line: false)
+            }
+            if sc.sky == .snow || sc.snowCover {
+                for i in 0..<4 {   // 포엽 끝 솜털이 차례로 반짝
+                    let k = sin(time * 1.4 + CGFloat(i) * 1.6)
+                    let a = CGFloat(i * 2) / CGFloat(lens.count) * 2 * .pi + spin + .pi / 2
+                    if k > 0.3 { sparkle(ctx, at: CGPoint(x: cos(a) * 15, y: sin(a) * 15), r: 3 * (k - 0.3) / 0.7, color: rgb(0.85, 0.94, 1)) }
+                }
+            }
+        case .ghost:
+            // 유령꽃(수정난풀): 밀랍처럼 희고 반투명한 꽃대가 지팡이처럼 휘고, 끝에 종 꽃이 고개를 숙인다.
+            // 꽃대엔 뾰족한 비늘잎, 종 안쪽은 푸르스름하게 어둡다. 뒤로 작은 꽃대가 하나 더 있고, 희미하게 빛이 일렁인다
+            let flicker = 0.78 + 0.14 * sin(time * 1.7)
+            glow(ctx, at: CGPoint(x: 6, y: 6), radius: 26, color: rgb(0.85, 0.92, 1), alpha: 0.4 * flicker)
+            let wax = rgb(0.97, 0.98, 1), shade = rgb(0.8, 0.85, 0.94), rim = rgb(0.6, 0.66, 0.8)
+            func ghostStem(from a: CGPoint, ctl: CGPoint, to b: CGPoint, bellScale k: CGFloat, tilt: CGFloat) {
+                let stalk = CGMutablePath()
+                stalk.move(to: a); stalk.addQuadCurve(to: b, control: ctl)
+                ctx.setStrokeColor(rim.cgColor); ctx.setLineWidth(4 * k); ctx.addPath(stalk); ctx.strokePath()
+                ctx.setStrokeColor(wax.cgColor); ctx.setLineWidth(2.6 * k); ctx.addPath(stalk); ctx.strokePath()
+                ctx.setStrokeColor(NSColor.white.cgColor); ctx.setLineWidth(0.8 * k); ctx.addPath(stalk); ctx.strokePath()   // 밀랍 윤기
+                for t in [CGFloat(0.2), 0.42] {   // 작은 비늘잎 (꽃대 아래쪽에 바짝 붙는다)
+                    let u = 1 - t
+                    let p = CGPoint(x: u * u * a.x + 2 * u * t * ctl.x + t * t * b.x, y: u * u * a.y + 2 * u * t * ctl.y + t * t * b.y)
+                    let scale = CGMutablePath()
+                    scale.move(to: p)
+                    scale.addQuadCurve(to: CGPoint(x: p.x - 1.8 * k, y: p.y + 2.6 * k), control: CGPoint(x: p.x - 1.9 * k, y: p.y + 0.6 * k))
+                    scale.addQuadCurve(to: CGPoint(x: p.x + 0.2 * k, y: p.y + 1.2 * k), control: CGPoint(x: p.x - 0.4 * k, y: p.y + 2.4 * k))
+                    ctx.setFillColor(wax.cgColor); ctx.addPath(scale); ctx.fillPath()
+                    ctx.setStrokeColor(rim.cgColor); fine(ctx, 0.7); ctx.addPath(scale); ctx.strokePath()
+                }
+                ctx.saveGState(); ctx.translateBy(x: b.x, y: b.y); ctx.rotate(by: tilt + spin); ctx.scaleBy(x: k, y: k)
+                let bell = CGMutablePath()
+                bell.move(to: CGPoint(x: 0, y: 0.5))
+                bell.addCurve(to: CGPoint(x: -5.4, y: -11), control1: CGPoint(x: -4.4, y: 0.5), control2: CGPoint(x: -6, y: -6))
+                bell.addQuadCurve(to: CGPoint(x: -2.2, y: -12.4), control: CGPoint(x: -4, y: -13))   // 다섯 갈래 끝
+                bell.addQuadCurve(to: CGPoint(x: 2.2, y: -12.4), control: CGPoint(x: 0, y: -13.6))
+                bell.addQuadCurve(to: CGPoint(x: 5.4, y: -11), control: CGPoint(x: 4, y: -13))
+                bell.addCurve(to: CGPoint(x: 0, y: 0.5), control1: CGPoint(x: 6, y: -6), control2: CGPoint(x: 4.4, y: 0.5))
+                ctx.saveGState(); ctx.addPath(bell); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [wax.cgColor, wax.cgColor, shade.cgColor] as CFArray, locations: [0, 0.5, 1]) {
+                    ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: 0.5), end: CGPoint(x: 0, y: -12.5), options: [])
+                }
+                ctx.setStrokeColor(shade.cgColor); fine(ctx, 0.6)   // 꽃잎 결
+                for x in [CGFloat(-2.6), 0, 2.6] { ctx.move(to: CGPoint(x: x * 0.3, y: -1.5)); ctx.addLine(to: CGPoint(x: x, y: -11.5)); ctx.strokePath() }
+                ctx.setFillColor(NSColor.white.cgColor); ctx.fillEllipse(in: CGRect(x: -3.6, y: -7, width: 1.5, height: 4.4))   // 윤기
+                ctx.restoreGState()
+                ctx.setStrokeColor(rim.cgColor); ctx.setLineWidth(1); ctx.addPath(bell); ctx.strokePath()
+                ctx.setFillColor(rgb(0.42, 0.46, 0.6).withAlphaComponent(0.85).cgColor)   // 종 안쪽 그늘과 암술
+                ctx.fillEllipse(in: CGRect(x: -2.6, y: -13.4, width: 5.2, height: 1.6))
+                ctx.restoreGState()
+            }
+            // 두 꽃대는 한 밑동에서 함께 솟는다 (화분에선 줄기 끝에, 도감에선 낙엽 덮인 흙더미에 뿌리내린다)
+            let root = CGPoint(x: -1, y: -15)
+            ctx.saveGState(); ctx.setAlpha(flicker * 0.85)
+            ghostStem(from: CGPoint(x: root.x - 1, y: root.y), ctl: CGPoint(x: -4, y: 6), to: CGPoint(x: -10, y: 5), bellScale: 0.7, tilt: 0.55)
+            ctx.restoreGState()
+            ctx.saveGState(); ctx.setAlpha(0.55 + 0.45 * flicker)
+            ghostStem(from: root, ctl: CGPoint(x: -1, y: 20), to: CGPoint(x: 9, y: 15), bellScale: 1, tilt: -0.45)
+            ctx.restoreGState()
+            if drawingIcon {   // 숲 바닥: 이끼 낀 흙더미에 낙엽 몇 장
+                let mound = CGMutablePath()
+                mound.move(to: CGPoint(x: root.x - 13, y: root.y - 3))
+                mound.addQuadCurve(to: CGPoint(x: root.x + 13, y: root.y - 3), control: CGPoint(x: root.x, y: root.y + 7))
+                mound.closeSubpath()
+                fillStroke(ctx, mound, rgb(0.42, 0.32, 0.24), width: 1)
+                ctx.setFillColor(rgb(0.4, 0.58, 0.32).cgColor)   // 이끼
+                for (x, y, r) in [(-8.0, -1.2, 2.2), (-3.5, 0.6, 2.6), (3.0, 0.4, 2.4), (8.5, -1.4, 2)] {
+                    ctx.fillEllipse(in: CGRect(x: root.x + x - r, y: root.y + y - r * 0.6, width: r * 2, height: r * 1.2))
+                }
+                for (x, y, a, c) in [(-6.0, -1.5, 0.4, rgb(0.82, 0.52, 0.22)), (6.0, -1.8, -0.5, rgb(0.72, 0.4, 0.2))] {   // 낙엽
+                    ctx.saveGState(); ctx.translateBy(x: root.x + x, y: root.y + y); ctx.rotate(by: a)
+                    fillStroke(ctx, CGPath(ellipseIn: CGRect(x: -3.4, y: -1.4, width: 6.8, height: 2.8), transform: nil), c, width: 0.7)
+                    ctx.restoreGState()
+                }
+            }
+        case .trumpetCreeper:
+            // 능소화: 꽃대 끝에서 덩굴이 오른쪽으로 휘어 늘어지고, 주황 나팔꽃 네 송이가 고개 숙여 줄줄이 달린다.
+            // 능소화는 시들기 전에 꽃이 통째로 떨어진다: 14초마다 맨 끝 송이가 툭 떨어졌다가 다시 핀다
+            // 덩굴: 위로 올라가다 오른쪽으로 둥글게 휘어 아래로 늘어진다
+            let p0 = CGPoint(x: 0, y: -6), c1 = CGPoint(x: 1, y: 22), c2 = CGPoint(x: 24, y: 24), p3 = CGPoint(x: 28, y: 2)
+            func onVine(_ t: CGFloat) -> CGPoint {
+                let u = 1 - t
+                return CGPoint(x: u * u * u * p0.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * p3.x,
+                               y: u * u * u * p0.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * p3.y)
+            }
+            let vine = CGMutablePath()
+            vine.move(to: p0); vine.addCurve(to: p3, control1: c1, control2: c2)
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(2.8)); ctx.addPath(vine); ctx.strokePath()
+            ctx.setStrokeColor(fade(rgb(0.6, 0.52, 0.32)).cgColor); ctx.setLineWidth(1.4); ctx.addPath(vine); ctx.strokePath()
+            // 덩굴 잎: 작은 잎이 마주 난다
+            for (k, t) in [CGFloat(0.25), 0.58].enumerated() {
+                let at = onVine(t)
+                drawLeaf(ctx, at: at, angle: 1.9 + CGFloat(k) * 0.2 + spin, length: 7, color: fade(Config.leafColor))
+                drawLeaf(ctx, at: at, angle: 0.5 - CGFloat(k) * 0.3 + spin, length: 6.5, color: fade(Config.leafColor))
+            }
+            let orange = fade(rgb(0.98, 0.52, 0.2)), deep = fade(rgb(0.86, 0.3, 0.12)), throat = fade(rgb(1, 0.8, 0.36))
+            func trumpet(at: CGPoint, angle: CGFloat, s: CGFloat) {
+                ctx.saveGState()
+                ctx.translateBy(x: at.x, y: at.y); ctx.rotate(by: angle); ctx.scaleBy(x: s, y: s)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1))
+                ctx.move(to: .zero); ctx.addLine(to: CGPoint(x: 0, y: -2.5)); ctx.strokePath()   // 꽃자루
+                ctx.translateBy(x: 0, y: -2.5)
+                // 꽃통: 아래로 갈수록 벌어진다 (위는 짙은 주홍)
+                let tube = CGMutablePath()
+                tube.move(to: CGPoint(x: -1.3, y: 0)); tube.addLine(to: CGPoint(x: 1.3, y: 0))
+                tube.addQuadCurve(to: CGPoint(x: 3.2, y: -8), control: CGPoint(x: 1.5, y: -5))
+                tube.addLine(to: CGPoint(x: -3.2, y: -8))
+                tube.addQuadCurve(to: CGPoint(x: -1.3, y: 0), control: CGPoint(x: -1.5, y: -5))
+                tube.closeSubpath()
+                ctx.saveGState(); ctx.addPath(tube); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [deep.cgColor, orange.cgColor] as CFArray, locations: [0, 1]) {
+                    ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: 0, y: -8), options: [])
+                }
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(tube); ctx.strokePath()
+                // 입: 둥근 꽃잎 다섯 갈래가 벌어진 나팔 (조금 아래에서 올려다본 모습)
+                ctx.translateBy(x: 0, y: -9.6); ctx.scaleBy(x: 1, y: 0.66)
+                let mouth = CGMutablePath()
+                for k in 0..<5 {
+                    let a = CGFloat(k) / 5 * 2 * .pi + .pi / 2
+                    mouth.addEllipse(in: CGRect(x: cos(a) * 2.9 - 3, y: sin(a) * 2.9 - 3, width: 6, height: 6))
+                }
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(2)); ctx.addPath(mouth); ctx.strokePath()
+                ctx.setFillColor(orange.cgColor); ctx.addPath(mouth); ctx.fillPath()
+                ctx.setFillColor(throat.cgColor); ctx.fillEllipse(in: CGRect(x: -2.3, y: -2.3, width: 4.6, height: 4.6))
+                ctx.setStrokeColor(deep.cgColor); fine(ctx, 0.7)   // 목에 붉은 줄
+                for k in 0..<5 {
+                    let a = CGFloat(k) / 5 * 2 * .pi + .pi / 2
+                    ctx.move(to: .zero); ctx.addLine(to: CGPoint(x: cos(a) * 3.4, y: sin(a) * 3.4)); ctx.strokePath()
+                }
+                ctx.restoreGState()
+            }
+            let phase = time.truncatingRemainder(dividingBy: 14)
+            for (i, t) in [CGFloat(0.36), 0.58, 0.8, 1].enumerated() {
+                var at = onVine(t)
+                var angle = sin(time * 1.2 + CGFloat(i)) * 0.1 + CGFloat(i) * 0.08
+                var s: CGFloat = 0.9 + CGFloat(i) * 0.05, alpha: CGFloat = 1
+                if i == 3 {
+                    if phase >= 10, phase < 11.2 {             // 툭 떨어진다
+                        let k = (phase - 10) / 1.2
+                        at.y -= k * k * 34; at.x += k * 3; angle += k * 1.3
+                        alpha = 1 - max(0, (k - 0.55) / 0.45)
+                    } else if phase >= 11.2 {                  // 그 자리에 새 꽃이 핀다
+                        s *= 0.25 + 0.75 * min(1, (phase - 11.2) / 2.8)
+                    }
+                }
+                ctx.saveGState(); ctx.setAlpha(alpha)
+                trumpet(at: at, angle: angle, s: s)
+                ctx.restoreGState()
+            }
+            dot(ctx, onVine(0.9), 1.5, fade(rgb(0.9, 0.6, 0.3)))   // 덩굴 아래쪽 꽃봉오리
+        case .bleedingHeart:
+            // 금낭화: 휘어진 꽃대에 주머니 꽃이 줄줄이 매달린다. 바깥 꽃잎은 끝이 뒤로 말리고, 아래로 하얀 속꽃잎이 이슬처럼 나온다
+            let p0 = CGPoint(x: -6, y: -6), p1 = CGPoint(x: 4, y: 26), p2 = CGPoint(x: 30, y: 10)
+            let arch = CGMutablePath()
+            arch.move(to: p0); arch.addQuadCurve(to: p2, control: p1)
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(2.4)); ctx.addPath(arch); ctx.strokePath()
+            ctx.setStrokeColor(rgb(0.62, 0.5, 0.46).cgColor); ctx.setLineWidth(1.2); ctx.addPath(arch); ctx.strokePath()
+            let pink = fade(rgb(0.95, 0.36, 0.58)), deep = fade(rgb(0.82, 0.2, 0.44)), light = fade(rgb(1, 0.62, 0.76))
+            for (i, t) in [CGFloat(0.3), 0.5, 0.68, 0.84].enumerated() {
+                let u = 1 - t
+                let at = CGPoint(x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x, y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y)
+                let s = 1.1 - CGFloat(i) * 0.15
+                let swing = sin(time * 1.5 + CGFloat(i) * 0.9) * 0.08
+                ctx.saveGState()
+                ctx.translateBy(x: at.x, y: at.y); ctx.rotate(by: swing)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.9))
+                ctx.move(to: .zero); ctx.addLine(to: CGPoint(x: 0, y: -3 * s)); ctx.strokePath()   // 꽃자루
+                ctx.translateBy(x: 0, y: -3 * s); ctx.scaleBy(x: s, y: s)
+                // 주머니: 위가 두 갈래로 볼록하고 아래로 모인다
+                let sac = CGMutablePath()
+                sac.move(to: CGPoint(x: 0, y: -1))
+                sac.addCurve(to: CGPoint(x: 0, y: -11), control1: CGPoint(x: 7.5, y: 3), control2: CGPoint(x: 6, y: -7))
+                sac.addCurve(to: CGPoint(x: 0, y: -1), control1: CGPoint(x: -6, y: -7), control2: CGPoint(x: -7.5, y: 3))
+                ctx.saveGState(); ctx.addPath(sac); ctx.clip()
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [light.cgColor, pink.cgColor, deep.cgColor] as CFArray, locations: [0, 0.45, 1]) {
+                    ctx.drawLinearGradient(g, start: CGPoint(x: -3, y: 1), end: CGPoint(x: 2, y: -11), options: [])
+                }
+                ctx.restoreGState()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(sac); ctx.strokePath()
+                ctx.setStrokeColor(deep.withAlphaComponent(0.7).cgColor); fine(ctx, 0.7)   // 가운데 접힌 금
+                ctx.move(to: CGPoint(x: 0, y: -1.5)); ctx.addLine(to: CGPoint(x: 0, y: -8)); ctx.strokePath()
+                // 뒤로 말린 바깥 꽃잎 끝
+                for side in [CGFloat(-1), 1] {
+                    let curl = CGMutablePath()
+                    curl.move(to: CGPoint(x: side * 4.6, y: -7.2))
+                    curl.addQuadCurve(to: CGPoint(x: side * 7.2, y: -5.6), control: CGPoint(x: side * 6.8, y: -8.6))
+                    curl.addQuadCurve(to: CGPoint(x: side * 5.2, y: -5.2), control: CGPoint(x: side * 6.2, y: -5))
+                    fillStroke(ctx, curl, pink, width: 0.8)
+                }
+                // 하얀 속꽃잎 (이슬 모양)
+                let drop = CGMutablePath()
+                drop.move(to: CGPoint(x: 0, y: -9.5))
+                drop.addQuadCurve(to: CGPoint(x: 0, y: -15.5), control: CGPoint(x: 3.4, y: -13.5))
+                drop.addQuadCurve(to: CGPoint(x: 0, y: -9.5), control: CGPoint(x: -3.4, y: -13.5))
+                fillStroke(ctx, drop, fade(rgb(0.99, 0.97, 0.98)), width: 0.8)
+                dot(ctx, CGPoint(x: 0, y: -15), 0.8, deep, line: false)
+                ctx.restoreGState()
+            }
+            dot(ctx, p2, 1.3, fade(rgb(0.6, 0.78, 0.45)))   // 꽃대 끝 봉오리
+        case .bud:
+            // 히든 꽃봉오리: 진화를 기다리던 반짝이는 봉오리 그대로
+            drawBud(ctx, at: o)
+        case .poinsettia:
+            // 붉은 잎이 별처럼 두 겹, 가운데 작은 노란 꽃. 저녁·밤엔 금빛이 반짝인다
+            // 붉은 포엽 아래로 짙은 초록 잎이 몇 장 비친다
+            for deg in [CGFloat(-60), -120, 200] {
+                ctx.saveGState(); ctx.rotate(by: deg * .pi / 180)
+                let lf = CGMutablePath()
+                lf.move(to: CGPoint(x: 4, y: 0)); lf.addQuadCurve(to: CGPoint(x: 17, y: 0), control: CGPoint(x: 10, y: 5.6)); lf.addQuadCurve(to: CGPoint(x: 4, y: 0), control: CGPoint(x: 10, y: -5.6))
+                fillRadial(ctx, lf, colors: [fade(rgb(0.16, 0.4, 0.2)), fade(rgb(0.3, 0.56, 0.28))], stops: [0.2, 1], radius: 17, line: 1)
+                ctx.restoreGState()
+            }
+            func bract(_ a: CGFloat, len L: CGFloat, w W: CGFloat, base: NSColor, tip: NSColor) {
+                ctx.saveGState(); ctx.rotate(by: a)
+                let pt = CGMutablePath()
+                pt.move(to: CGPoint(x: 1, y: 0))
+                pt.addQuadCurve(to: CGPoint(x: L, y: 0), control: CGPoint(x: L * 0.45, y: W))
+                pt.addQuadCurve(to: CGPoint(x: 1, y: 0), control: CGPoint(x: L * 0.45, y: -W))
+                fillRadial(ctx, pt, colors: [base, tip], stops: [0.15, 1], radius: L, line: 1.2)
+                ctx.setStrokeColor(rgb(0.6, 0.04, 0.1).withAlphaComponent(0.45).cgColor); fine(ctx, 0.6)   // 잎맥
+                ctx.move(to: CGPoint(x: 2, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.85, y: 0)); ctx.strokePath()
+                for k in 1...2 {
+                    let x = L * CGFloat(k) * 0.28
+                    for sd in [CGFloat(1), -1] { ctx.move(to: CGPoint(x: x, y: 0)); ctx.addLine(to: CGPoint(x: x + 2.6, y: sd * W * 0.32)); ctx.strokePath() }
+                }
+                ctx.restoreGState()
+            }
+            for i in 0..<6 { bract(.pi / 2 + CGFloat(i) / 6 * 2 * .pi + spin, len: 14, w: 8, base: fade(rgb(0.68, 0.06, 0.12)), tip: fade(rgb(0.9, 0.14, 0.18))) }
+            for i in 0..<6 { bract(.pi / 2 + .pi / 6 + CGFloat(i) / 6 * 2 * .pi + spin, len: 9.5, w: 6.5, base: fade(rgb(0.8, 0.12, 0.16)), tip: fade(rgb(0.98, 0.32, 0.32))) }
+            for (x, y) in [(0.0, 0.0), (-2.2, 1.4), (2.2, 1.2), (0.0, -2.3), (-1.2, 2.8), (1.6, -1.6)] {   // 가운데 작은 꽃: 초록 단지에 노란 꿀샘, 붉은 수술
+                dot(ctx, CGPoint(x: x, y: y), 1.3, fade(rgb(0.56, 0.7, 0.24)))
+                dot(ctx, CGPoint(x: x + 0.4, y: y + 0.4), 0.55, fade(rgb(1, 0.86, 0.24)), line: false)
+            }
+            dot(ctx, CGPoint(x: -0.6, y: 0.2), 0.45, fade(rgb(0.86, 0.12, 0.16)), line: false)
+            if sc.part == .evening || sc.part == .night {
+                for i in 0..<3 {
+                    let a = CGFloat(i) * 2.1 + 0.6
+                    sparkle(ctx, at: CGPoint(x: cos(a) * 17, y: sin(a) * 15), r: 1.6 + 1.4 * max(0, sin(time * 2.2 + CGFloat(i) * 1.7)), color: rgb(1, 0.88, 0.45))
+                }
+            }
+        case .ivy:
+            // 마지막 잎새: 창밖 벽돌담을 타고 오른 앙상한 담쟁이 덩굴에 잎이 딱 한 장 남아 있다.
+            // 잎은 가운데가 짙은 초록, 톱니 가장자리가 누렇게 바랬다. 다른 잎은 가끔 떨어져 내리지만 이 잎은 비바람에 흔들려도 버틴다
+            // 벽돌담 (가장자리로 갈수록 옅어져 창밖 풍경처럼)
+            let brickA = fade(rgb(0.7, 0.34, 0.24)), brickB = fade(rgb(0.78, 0.44, 0.3))
+            let rowH: CGFloat = 6.4, brickW: CGFloat = 12.8
+            for row in 0..<4 {   // 식물 잎을 가리지 않게 꽃대 끝 위로만
+                let y = -2 + CGFloat(row) * rowH
+                let shift: CGFloat = row % 2 == 0 ? 0 : brickW / 2
+                for col in -2...2 {
+                    let x = CGFloat(col) * brickW - shift
+                    let mid = CGPoint(x: x + brickW / 2, y: y + rowH / 2)
+                    let d = hypot(mid.x, (mid.y - 11) * 1.3)
+                    let a = max(0, min(1, (23 - d) / 6))
+                    guard a > 0 else { continue }
+                    let color = (row * 7 + col * 3) % 3 == 0 ? brickB : brickA
+                    ctx.setFillColor(color.withAlphaComponent(a * 0.7).cgColor)   // 잎이 돋보이게 벽은 조금 옅게
+                    ctx.addPath(CGPath(roundedRect: CGRect(x: x + 0.6, y: y + 0.6, width: brickW - 1.2, height: rowH - 1.2), cornerWidth: 1, cornerHeight: 1, transform: nil))
+                    ctx.fillPath()
+                }
+            }
+            // 잎이 다 떨어진 덩굴: 구불구불 벽을 타고 오른다. 잎 떨어진 자리마다 마디, 끝에는 덩굴손
+            let bark = fade(rgb(0.42, 0.28, 0.2))
+            let vine = CGMutablePath()
+            vine.move(to: CGPoint(x: 0, y: -7))
+            vine.addCurve(to: CGPoint(x: -6, y: 8), control1: CGPoint(x: -7, y: -2), control2: CGPoint(x: -2, y: 3))
+            vine.addCurve(to: CGPoint(x: -7, y: 22), control1: CGPoint(x: -10, y: 13), control2: CGPoint(x: -3, y: 17))
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(3.2)); ctx.addPath(vine); ctx.strokePath()
+            ctx.setStrokeColor(bark.cgColor); ctx.setLineWidth(1.8); ctx.addPath(vine); ctx.strokePath()
+            ctx.setStrokeColor(bark.cgColor); ctx.setLineWidth(1.1)
+            for (from, to) in [(CGPoint(x: -3.4, y: 1.5), CGPoint(x: -8.6, y: 0.6)), (CGPoint(x: -4.2, y: 5), CGPoint(x: -0.4, y: 7.4)),
+                               (CGPoint(x: -7.6, y: 12), CGPoint(x: -12.4, y: 13.6)), (CGPoint(x: -5.8, y: 18), CGPoint(x: -1.6, y: 20.4))] {
+                ctx.move(to: from); ctx.addLine(to: to); ctx.strokePath()
+                dot(ctx, to, 0.7, bark, line: false)   // 벽에 붙은 흡착 마디
+            }
+            let curl = CGMutablePath()   // 덩굴손
+            curl.move(to: CGPoint(x: -7, y: 22))
+            curl.addCurve(to: CGPoint(x: -10.6, y: 24.4), control1: CGPoint(x: -8, y: 25.4), control2: CGPoint(x: -11.4, y: 26))
+            curl.addCurve(to: CGPoint(x: -9.2, y: 23.4), control1: CGPoint(x: -10, y: 23.2), control2: CGPoint(x: -9.2, y: 23.4))
+            ctx.setLineWidth(0.9); ctx.addPath(curl); ctx.strokePath()
+            // 다른 잎은 이따금 떨어져 내린다
+            let ph = (time / 8.5).truncatingRemainder(dividingBy: 1)
+            if ph < 0.72 {
+                let t = ph / 0.72
+                let at = CGPoint(x: -4 + t * 10 + sin(t * 9) * 4, y: 24 - t * 40)
+                ctx.saveGState()
+                ctx.translateBy(x: at.x, y: at.y); ctx.rotate(by: t * 7)
+                ctx.setFillColor(rgb(0.78, 0.55, 0.25).withAlphaComponent((1 - t) * 0.85).cgColor)
+                ctx.fillEllipse(in: CGRect(x: -2.4, y: -1.4, width: 4.8, height: 2.8))
+                ctx.restoreGState()
+            }
+            // 마지막 잎새: 짧은 잎자루에 매달려 흔들린다 (비·눈 오는 날엔 세차게, 그래도 떨어지지 않는다)
+            let stormy = sc.sky == .rain || sc.sky == .snow
+            let sway = stormy ? sin(time * 4.2) * 0.2 + sin(time * 9.7) * 0.06 : sin(time * 1.2) * 0.08
+            let node = CGPoint(x: -7.2, y: 13.5), hang = CGPoint(x: 2.6, y: 15.2)
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.3))
+            ctx.move(to: node); ctx.addQuadCurve(to: hang, control: CGPoint(x: -2, y: 18.6)); ctx.strokePath()
+            ctx.saveGState()
+            ctx.translateBy(x: hang.x, y: hang.y); ctx.rotate(by: 0.18 + sway); ctx.scaleBy(x: 1.25, y: 1.25)   // 마지막 잎새가 주인공: 크게
+            // 세 갈래 잎 (아래로 늘어지고, 밑동은 오목, 가장자리는 톱니)
+            let leaf = CGMutablePath()
+            leaf.move(to: .zero)
+            let n = 44
+            for k in 0...n {
+                let th = (-102 + 204 * CGFloat(k) / CGFloat(n)) * .pi / 180
+                let c3 = cos(1.5 * th)
+                var r = 12 * (0.58 + 0.42 * c3 * c3)
+                r *= k % 2 == 0 ? 1.05 : 0.95   // 톱니
+                leaf.addLine(to: CGPoint(x: sin(th) * r, y: -cos(th) * r))
+            }
+            leaf.closeSubpath()
+            let heart = fade(rgb(0.16, 0.42, 0.18)), green = fade(rgb(0.34, 0.6, 0.26)), sere = fade(rgb(0.94, 0.68, 0.22))
+            ctx.saveGState(); ctx.addPath(leaf); ctx.clip()
+            if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [heart.cgColor, green.cgColor, sere.cgColor] as CFArray, locations: [0, 0.5, 0.95]) {
+                ctx.drawRadialGradient(g, startCenter: CGPoint(x: 0, y: -1), startRadius: 0, endCenter: CGPoint(x: 0, y: -1), endRadius: 12.5, options: [])
+            }
+            ctx.restoreGState()
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.2)); ctx.addPath(leaf); ctx.strokePath()
+            ctx.setStrokeColor(rgb(0.86, 0.9, 0.6).withAlphaComponent(0.8).cgColor); fine(ctx, 0.7)   // 잎맥
+            for deg in [CGFloat(-60), 0, 60] {
+                let a = deg * .pi / 180
+                ctx.move(to: CGPoint(x: 0, y: -0.5)); ctx.addLine(to: CGPoint(x: sin(a) * 9.6, y: -cos(a) * 9.6)); ctx.strokePath()
+            }
+            ctx.restoreGState()
+            if sin(time * 0.7) > 0.8 {   // 오래 버틴 잎이 가끔 반짝인다
+                let k = (sin(time * 0.7) - 0.8) / 0.2
+                sparkle(ctx, at: CGPoint(x: 14, y: 7), r: 4.5 * k, color: rgb(1, 0.95, 0.6))
+            }
+        case .golden:
+            // 황금꽃: 금속처럼 빛이 도는 금빛 꽃잎 세 겹, 가운데 깎은 호박 보석. 꽃잎 끝이 차례로 반짝이고
+            // 금가루가 천천히 흘러내린다 (시들어도 빛깔은 그대로)
+            glow(ctx, at: o, radius: 30, color: rgb(1, 0.85, 0.35), alpha: 0.5 + 0.12 * sin(time * 1.8))
+            for k in 0..<7 {   // 흘러내리는 금가루
+                let ph = (time * 0.22 + CGFloat(k) * 0.143).truncatingRemainder(dividingBy: 1)
+                let x = sin(CGFloat(k) * 2.3) * 11 + sin(time * 1.3 + CGFloat(k)) * 1.6
+                dot(ctx, CGPoint(x: x, y: -6 - ph * 24), 0.9 - ph * 0.4, rgb(1, 0.82, 0.3).withAlphaComponent(1 - ph), line: false)
+            }
+            func goldPetal(_ rot: CGFloat, len L: CGFloat, w W: CGFloat, lift: CGFloat) {
+                ctx.saveGState(); ctx.rotate(by: rot)
+                let p = CGMutablePath()
+                p.move(to: CGPoint(x: 1, y: 0))
+                p.addCurve(to: CGPoint(x: L, y: 0), control1: CGPoint(x: L * 0.3, y: W), control2: CGPoint(x: L * 0.8, y: W * 0.7))
+                p.addCurve(to: CGPoint(x: 1, y: 0), control1: CGPoint(x: L * 0.8, y: -W * 0.7), control2: CGPoint(x: L * 0.3, y: -W))
+                ctx.saveGState(); ctx.addPath(p); ctx.clip()
+                let dark = rgb(0.76 + lift, 0.5 + lift, 0.06), bright = rgb(1, 0.95, 0.62), mid = rgb(0.98, 0.74 + lift * 0.5, 0.16)
+                if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [dark.cgColor, mid.cgColor, bright.cgColor, mid.cgColor, dark.cgColor] as CFArray, locations: [0, 0.3, 0.45, 0.7, 1]) {
+                    ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: W), end: CGPoint(x: 0, y: -W), options: [])
+                }
+                ctx.restoreGState()
+                ctx.setStrokeColor(rgb(0.6, 0.38, 0.05).cgColor); ctx.setLineWidth(0.8); ctx.addPath(p); ctx.strokePath()
+                ctx.setStrokeColor(rgb(1, 0.98, 0.8).withAlphaComponent(0.7).cgColor); fine(ctx, 0.5)   // 가운데 결
+                ctx.move(to: CGPoint(x: 3, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.75, y: 0)); ctx.strokePath()
+                ctx.restoreGState()
+            }
+            for i in 0..<8 { goldPetal(.pi / 2 + CGFloat(i) / 8 * 2 * .pi + spin, len: 16.5, w: 4.6, lift: 0) }
+            for i in 0..<8 { goldPetal(.pi / 2 + .pi / 8 + CGFloat(i) / 8 * 2 * .pi + spin, len: 12, w: 4.2, lift: 0.08) }
+            for i in 0..<5 { goldPetal(.pi / 2 + CGFloat(i) / 5 * 2 * .pi - spin, len: 7.4, w: 3.8, lift: 0.16) }
+            // 가운데 보석: 여섯 모로 깎은 호박빛, 면마다 빛이 갈린다
+            let gem = CGMutablePath()
+            for j in 0..<6 {
+                let a = CGFloat(j) / 6 * 2 * .pi + .pi / 6
+                let v = CGPoint(x: cos(a) * 3.8, y: sin(a) * 3.8)
+                if j == 0 { gem.move(to: v) } else { gem.addLine(to: v) }
+            }
+            gem.closeSubpath()
+            fillStroke(ctx, gem, rgb(1, 0.66, 0.12), width: 0.8)
+            let facet = CGMutablePath()
+            for j in 0..<6 {
+                let a = CGFloat(j) / 6 * 2 * .pi + .pi / 6
+                let v = CGPoint(x: cos(a) * 1.9, y: sin(a) * 1.9)
+                if j == 0 { facet.move(to: v) } else { facet.addLine(to: v) }
+            }
+            facet.closeSubpath()
+            ctx.setFillColor(rgb(1, 0.9, 0.55).cgColor); ctx.addPath(facet); ctx.fillPath()
+            sparkle(ctx, at: CGPoint(x: -1, y: 1), r: 2.2, color: .white)
+            // 꽃잎 끝이 차례로 반짝
+            let beat = time * 1.3
+            let tip = Int(beat) % 8, k = beat - floor(beat)
+            let ta = .pi / 2 + CGFloat(tip) / 8 * 2 * .pi + spin
+            sparkle(ctx, at: CGPoint(x: cos(ta) * 15.5, y: sin(ta) * 15.5), r: 3.4 * sin(k * .pi), color: rgb(1, 0.98, 0.75))
+        }
+        ctx.restoreGState()
+    }
+
+    /// 도감에서 곧은 꽃대 없이 그리는 꽃: 덩굴·휘어진 꽃줄기·제 가지·잎이 있어 꽃대가 덧붙은 것처럼 보이는 꽃
+    static let stemlessIcons: Set<Bloom> = [.trumpetCreeper, .bleedingHeart, .lilyOfValley, .ivy, .ghost, .forgetMeNot, .balsam, .forsythia, .lotus, .dandelion, .strawberry]
+    static var bloomBoxCache: [Bloom: CGRect] = [:]
+    /// 도감 아이콘을 그리는 중 (민들레·딸기는 홀씨 공·열매를 곁들여 그린다)
+    var drawingIcon = false
+
+    /// 꽃 그림이 실제로 차지하는 범위 (꽃 가운데 기준, 크기 1). 한 번 그려 보고 진하게 칠해진 픽셀만 잰다 (옅은 후광은 빼고)
+    func bloomBox(_ b: Bloom, sc: Scene) -> CGRect? {
+        if let box = Pet.bloomBoxCache[b] { return box }
+        let px = 240, k: CGFloat = 2
+        guard let probe = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: px * 4,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = probe.data else { return nil }
+        probe.translateBy(x: CGFloat(px) / 2, y: CGFloat(px) / 2); probe.scaleBy(x: k, y: k)
+        probe.setLineCap(.round); probe.setLineJoin(.round)
+        drawBloom(probe, b, at: .zero, scale: 1, sc: sc, wilt: 0)
+        let bytes = data.bindMemory(to: UInt8.self, capacity: px * px * 4)
+        var minX = px, maxX = -1, minY = px, maxY = -1
+        for y in 0..<px { for x in 0..<px where bytes[(y * px + x) * 4 + 3] > 90 {
+            minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+        } }
+        guard maxX >= minX else { return nil }
+        // 비트맵 메모리는 위쪽 줄부터라 y 를 뒤집는다
+        let box = CGRect(x: (CGFloat(minX) - CGFloat(px) / 2) / k, y: (CGFloat(px) / 2 - CGFloat(maxY + 1)) / k,
+                         width: CGFloat(maxX - minX + 1) / k, height: CGFloat(maxY - minY + 1) / k)
+        Pet.bloomBoxCache[b] = box
+        return box
+    }
+
+    /// 도감 칸에 넣을 꽃 그림 (화분에 피는 진화 그림 그대로, 짧은 꽃대와 함께)
+    func bloomIcon(_ b: Bloom, size: CGFloat = 80) -> NSImage {
+        let px = Int(size * 2)
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8, samplesPerPixel: 4,
+                                         hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let gc = NSGraphicsContext(bitmapImageRep: rep) else { return NSImage() }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = gc
+        let ctx = gc.cgContext
+        ctx.scaleBy(x: 2, y: 2)
+        ctx.setLineCap(.round); ctx.setLineJoin(.round)
+        // 도감은 늘 활짝 핀 모습: 맑은 봄날 오전 10시 (달맞이꽃은 밤 9시)
+        let night = b == .eveningPrimrose
+        var sc = Scene(); sc.part = night ? .night : .day
+        var at = DateComponents(); at.year = 2026; at.month = 4; at.day = 15; at.hour = night ? 21 : 10; at.minute = 10
+        let fixed = Calendar.current.date(from: at) ?? Date()
+        let realClock = clock, realTime = time
+        clock = { fixed }; time = 2; drawingIcon = true   // 움직이는 꽃(능소화 낙화 등)도 도감엔 늘 같은 순간으로
+        defer { clock = realClock; time = realTime; drawingIcon = false }
+        let tall = b.tall
+        let glows = b == .ghost || b == .bud   // 빛이 번지는 꽃은 그림 밖으로 안 나가게 작게
+        // 덩굴·휘어진 꽃줄기·제 가지가 있는 꽃은 곧은 꽃대 없이, 그림이 차지하는 범위를 재서 칸 가운데에 맞춘다
+        if Pet.stemlessIcons.contains(b), let box = bloomBox(b, sc: sc) {
+            let fit = min(2, size * 0.86 / max(box.width, box.height))
+            drawBloom(ctx, b, at: CGPoint(x: size / 2 - box.midX * fit, y: size / 2 - box.midY * fit), scale: fit, sc: sc, wilt: 0)
+            NSGraphicsContext.restoreGraphicsState()
+            let image = NSImage(size: NSSize(width: size, height: size))
+            image.addRepresentation(rep)
+            return image
+        }
+        let scale: CGFloat = glows ? 1.25 : b.rarity == .legend || b == .golden ? 1.5 : b == .ivy ? 1.4 : tall ? 1.55 : 2   // 전설은 후광까지 들어오게   // 담쟁이는 벽돌담까지 들어오게
+        let c = CGPoint(x: size / 2, y: tall ? size * 0.34 : size * 0.5)
+        let clover = b == .clover || b == .luckyClover
+        let stemTop = clover ? size * 0.42 : c.y - 6 * scale
+        ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(3.4)
+        ctx.move(to: CGPoint(x: c.x, y: 2)); ctx.addLine(to: CGPoint(x: c.x, y: stemTop)); ctx.strokePath()
+        ctx.setStrokeColor((b.leafColor ?? Config.leafColor).cgColor); ctx.setLineWidth(1.8)
+        ctx.move(to: CGPoint(x: c.x, y: 2)); ctx.addLine(to: CGPoint(x: c.x, y: stemTop)); ctx.strokePath()
+        if clover {
+            // 클로버는 잎이 주인공: 잎 뭉치 위로 짧은 꽃대와 꽃
+            let leafAt = CGPoint(x: c.x, y: size * 0.42)
+            ctx.saveGState(); ctx.translateBy(x: leafAt.x, y: leafAt.y); ctx.scaleBy(x: 1.3, y: 1.3)
+            drawCloverLeaves(ctx, at: .zero, four: b == .luckyClover, color: b.leafColor ?? Config.leafColor, droop: 0)
+            ctx.restoreGState()
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.8)
+            ctx.move(to: leafAt); ctx.addLine(to: CGPoint(x: leafAt.x + 5, y: leafAt.y + 21)); ctx.strokePath()
+            drawBloom(ctx, b, at: CGPoint(x: leafAt.x + 5, y: leafAt.y + 25), scale: 1.4, sc: sc, wilt: 0)
+        } else {
+            drawBloom(ctx, b, at: c, scale: scale, sc: sc, wilt: 0)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        let img = NSImage(size: NSSize(width: size, height: size))
+        img.addRepresentation(rep)
+        return img
+    }
+
+    /// 완성체 열매: 딸기·민들레 홀씨·장미 열매 (나머지는 씨앗 꼬투리)
+    func drawBloomFruit(_ ctx: CGContext, _ b: Bloom, along onStem: (CGFloat) -> CGPoint, wilt: CGFloat) {
+        switch b {
+        case .strawberry:
+            let spots = [onStem(0.58), onStem(0.74), onStem(0.45)]
+            let offsets = [CGPoint(x: 15, y: -10), CGPoint(x: -15, y: -9), CGPoint(x: -14, y: -10)]
+            for i in 0..<min(growth.fruit, 3) {
+                let c = CGPoint(x: spots[i].x + offsets[i].x, y: spots[i].y + offsets[i].y)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.4)
+                ctx.move(to: CGPoint(x: c.x, y: c.y + 5)); ctx.addLine(to: CGPoint(x: c.x + 1, y: c.y + 11)); ctx.strokePath()
+                let berry = CGMutablePath()
+                berry.move(to: CGPoint(x: c.x - 6, y: c.y + 4))
+                berry.addQuadCurve(to: CGPoint(x: c.x, y: c.y - 8), control: CGPoint(x: c.x - 6, y: c.y - 4))
+                berry.addQuadCurve(to: CGPoint(x: c.x + 6, y: c.y + 4), control: CGPoint(x: c.x + 6, y: c.y - 4))
+                berry.addQuadCurve(to: CGPoint(x: c.x - 6, y: c.y + 4), control: CGPoint(x: c.x, y: c.y + 7))
+                let red = rgb(0.92, 0.18, 0.24)
+                fillStroke(ctx, berry, red.blended(withFraction: wilt * 0.5, of: Config.witheredColor) ?? red, width: 1.3)
+                for (x, y) in [(-2.5, 0.0), (2.5, 0.0), (0.0, -3.5), (-1.0, 3.0), (2.0, 2.8)] {
+                    dot(ctx, CGPoint(x: c.x + x, y: c.y + y), 0.7, rgb(1, 0.9, 0.5), line: false)
+                }
+                petalRing(ctx, at: CGPoint(x: c.x, y: c.y + 5), n: 4, inner: 0, len: 4, width: 2.4, rot: 0.4, pointed: true, line: 0.6) { _ in self.rgb(0.36, 0.62, 0.3) }
+            }
+        case .dandelion:
+            let from = onStem(0.55)
+            let c = CGPoint(x: from.x - 16, y: from.y + 22)
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.4)
+            ctx.move(to: from); ctx.addQuadCurve(to: c, control: CGPoint(x: from.x - 14, y: from.y + 6)); ctx.strokePath()
+            ctx.setStrokeColor(NSColor(white: 0.62, alpha: 0.9).cgColor); ctx.setLineWidth(0.8)
+            for i in 0..<16 {
+                let a = CGFloat(i) / 16 * 2 * .pi + sin(time * 0.7) * 0.05
+                let e = CGPoint(x: c.x + cos(a) * 10, y: c.y + sin(a) * 10)
+                ctx.move(to: c); ctx.addLine(to: e); ctx.strokePath()
+                dot(ctx, e, 1.6, NSColor(white: 1, alpha: 0.95), line: false)
+            }
+            dot(ctx, c, 2, rgb(0.75, 0.68, 0.45), line: false)
+        case .rose:
+            let from = onStem(0.6)
+            let c = CGPoint(x: from.x + 13, y: from.y - 6)
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.4)
+            ctx.move(to: from); ctx.addLine(to: CGPoint(x: c.x, y: c.y + 5)); ctx.strokePath()
+            fillStroke(ctx, CGPath(ellipseIn: CGRect(x: c.x - 4, y: c.y - 5, width: 8, height: 10), transform: nil), rgb(0.93, 0.38, 0.16), width: 1.2)
+            petalRing(ctx, at: CGPoint(x: c.x, y: c.y + 5), n: 4, inner: 0, len: 3.5, width: 1.8, rot: .pi / 4, pointed: true, line: 0.5) { _ in self.rgb(0.36, 0.55, 0.28) }
+        default:
+            drawPod(ctx, from: onStem(0.6))
+        }
     }
 
     /// 해바라기 머리: 봉오리 → 노란 꽃 → 씨앗이 여문 꽃
@@ -3849,32 +6218,6 @@ final class Pet: NSObject {
             ctx.fillEllipse(in: CGRect(x: center.x + cos(a) * r - 1.1, y: center.y + sin(a) * r - 1.1, width: 2.2, height: 2.2))
         }
         ctx.restoreGState()
-    }
-
-    /// 토마토 꽃: 작은 노란 별
-    func drawTinyFlower(_ ctx: CGContext, at c: CGPoint) {
-        ctx.setFillColor(NSColor(calibratedRed: 1, green: 0.86, blue: 0.25, alpha: 1).cgColor)
-        for i in 0..<5 {
-            let a = CGFloat(i) / 5 * 2 * .pi
-            ctx.fillEllipse(in: CGRect(x: c.x + cos(a) * 3 - 2.2, y: c.y + sin(a) * 3 - 2.2, width: 4.4, height: 4.4))
-        }
-        ctx.setFillColor(NSColor(calibratedRed: 0.9, green: 0.6, blue: 0.1, alpha: 1).cgColor)
-        ctx.fillEllipse(in: CGRect(x: c.x - 1.5, y: c.y - 1.5, width: 3, height: 3))
-    }
-
-    /// 방울토마토 열매: 꼭지가 달린 빨간 구슬
-    func drawTomato(_ ctx: CGContext, at c: CGPoint, wilt: CGFloat) {
-        ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.5)
-        ctx.move(to: CGPoint(x: c.x, y: c.y + 5)); ctx.addLine(to: CGPoint(x: c.x + 1, y: c.y + 11)); ctx.strokePath()
-        let red = NSColor(calibratedRed: 0.93, green: 0.26, blue: 0.2, alpha: 1)
-        let r = CGRect(x: c.x - 6, y: c.y - 6, width: 12, height: 12)
-        fillStroke(ctx, CGPath(ellipseIn: r, transform: nil), red.blended(withFraction: wilt * 0.5, of: Config.witheredColor) ?? red, width: 1.4)
-        ctx.setFillColor(NSColor.white.withAlphaComponent(0.7).cgColor)
-        ctx.fillEllipse(in: CGRect(x: c.x - 3.5, y: c.y + 1, width: 3, height: 2.4))
-        ctx.setStrokeColor(NSColor(calibratedRed: 0.3, green: 0.55, blue: 0.25, alpha: 1).cgColor); ctx.setLineWidth(1.6)
-        for a in [CGFloat(0.4), 1.57, 2.7] {
-            ctx.move(to: CGPoint(x: c.x, y: c.y + 5)); ctx.addLine(to: CGPoint(x: c.x + cos(a) * 4, y: c.y + 5 + sin(a) * 1.5 - 1)); ctx.strokePath()
-        }
     }
 
     /// 새싹 열매: 줄기에 매달린 콩 꼬투리
@@ -3941,155 +6284,6 @@ final class Pet: NSObject {
         return PlantShape(tip: along(1), top: 55 + h + (growth.flower ? 12 : 4), along: along)
     }
 
-    /// 분재: S자로 휜 굵은 줄기에 구름 모양 잎뭉치(가지 수만큼)가 붙는다
-    func drawBonsai(_ ctx: CGContext, _ f: PlantPose, species: Species, sc: Scene) -> PlantShape {
-        if species == .cherry { return drawCherry(ctx, f, sc: sc) }
-        let n = f.n
-        let grow = 1 + 0.1 * f.stature
-        let lean = f.sway + f.bend
-        // 흙선(테두리 윗면) 아래로는 그리지 않는다: 밑동이 화분 앞을 덮지 않고 흙에 박혀 보이게
-        ctx.saveGState()
-        defer { ctx.restoreGState() }
-        ctx.clip(to: CGRect(x: -200, y: 57.5, width: 400, height: 400))
-        // 줄기: 흙에서 왼쪽으로 휘었다가 오른쪽으로 돌아와 꼭대기로
-        let p0 = CGPoint(x: 4, y: 55)
-        let c1 = CGPoint(x: -24, y: 78)
-        let c2 = CGPoint(x: 28 + lean * 6, y: 100 * grow)
-        let p3 = CGPoint(x: -4 + lean * 16, y: 56 + 76 * grow - f.droop * 6)
-        func trunk(_ t: CGFloat) -> CGPoint {
-            let u = 1 - t
-            let a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t
-            return CGPoint(x: a * p0.x + b * c1.x + c * c2.x + d * p3.x, y: a * p0.y + b * c1.y + c * c2.y + d * p3.y)
-        }
-        let barkBase = NSColor(calibratedRed: 0.52, green: 0.36, blue: 0.23, alpha: 1)
-        let bark = barkBase.blended(withFraction: f.wilt * 0.4, of: NSColor(calibratedWhite: 0.55, alpha: 1)) ?? barkBase
-        let barkLine = NSColor(calibratedRed: 0.3, green: 0.2, blue: 0.12, alpha: 1)
-
-        // 잎뭉치 자리: 꼭대기, 왼쪽 가운데, 오른쪽 위, 오른쪽 아래, 왼쪽 위 순으로 늘어난다
-        let slots: [(t: CGFloat, dx: CGFloat, dy: CGFloat, w: CGFloat, h: CGFloat)] = [
-            (1.0, 0, 8, 48, 20), (0.42, -36, 4, 40, 17), (0.7, 32, 6, 38, 16), (0.24, 30, 8, 30, 14), (0.86, -30, 8, 32, 14)]
-        var pads: [CGPoint] = []
-        for i in 0..<n {
-            let s = slots[i]
-            let at = trunk(s.t)
-            let wobble = sin(time * 1.3 + CGFloat(i) * 1.7) * 1.2
-            pads.append(CGPoint(x: at.x + s.dx * grow + f.bend * 12 + wobble, y: at.y + s.dy - f.droop * 6))
-        }
-
-        // 가지 (줄기 뒤)
-        ctx.setLineCap(.round)
-        for i in 1..<max(1, n) {
-            let from = trunk(slots[i].t), to = pads[i]
-            let mid = CGPoint(x: (from.x + to.x) / 2, y: max(from.y, to.y) + 4)
-            let path = CGMutablePath(); path.move(to: from); path.addQuadCurve(to: to, control: mid)
-            ctx.setStrokeColor(barkLine.cgColor); ctx.setLineWidth(6.5); ctx.addPath(path); ctx.strokePath()
-            ctx.setStrokeColor(bark.cgColor); ctx.setLineWidth(3.8); ctx.addPath(path); ctx.strokePath()
-        }
-        // 줄기: 아래는 굵고 위로 갈수록 가늘게
-        let steps = 24
-        for pass in 0..<2 {
-            ctx.setStrokeColor((pass == 0 ? barkLine : bark).cgColor)
-            for i in 0..<steps {
-                let t0 = CGFloat(i) / CGFloat(steps), t1 = CGFloat(i + 1) / CGFloat(steps)
-                ctx.setLineWidth((15 - 10 * t0) + (pass == 0 ? 3 : 0))
-                ctx.move(to: trunk(t0)); ctx.addLine(to: trunk(t1)); ctx.strokePath()
-            }
-        }
-        // 드러난 뿌리
-        ctx.setStrokeColor(barkLine.cgColor); ctx.setLineWidth(2.2)
-        for dx in [CGFloat(-9), 15] {
-            ctx.move(to: CGPoint(x: p0.x + dx * 0.3, y: 60)); ctx.addQuadCurve(to: CGPoint(x: p0.x + dx, y: 58), control: CGPoint(x: p0.x + dx * 0.7, y: 61)); ctx.strokePath()
-        }
-        // 나무껍질 무늬: 비스듬한 갈라짐
-        ctx.setStrokeColor(barkLine.withAlphaComponent(0.45).cgColor); ctx.setLineWidth(1)
-        for t in [CGFloat(0.12), 0.3, 0.52] {
-            let a = trunk(t)
-            ctx.move(to: CGPoint(x: a.x - 3, y: a.y - 2)); ctx.addLine(to: CGPoint(x: a.x + 2, y: a.y + 3)); ctx.strokePath()
-        }
-
-        // 철마다: 봄 연두 새순과 송홧가루, 여름 짙고 풍성, 가을 묵은 솔잎이 누레져 떨어짐, 겨울 청록에 눈 모자
-        let ps = plantSeason(sc)
-        let season: Season? = ps.on ? ps.season : nil
-        let padBase: NSColor
-        switch season {
-        case .summer?: padBase = NSColor(calibratedRed: 0.16, green: 0.5, blue: 0.26, alpha: 1)
-        case .winter?: padBase = NSColor(calibratedRed: 0.18, green: 0.4, blue: 0.34, alpha: 1)
-        case .spring?: padBase = NSColor(calibratedRed: 0.28, green: 0.52, blue: 0.3, alpha: 1)
-        case .autumn?: padBase = NSColor(calibratedRed: 0.34, green: 0.48, blue: 0.26, alpha: 1)
-        default: padBase = NSColor(calibratedRed: 0.22, green: 0.46, blue: 0.28, alpha: 1)
-        }
-        let lush: CGFloat = season == .summer ? 1.08 : 1
-        for (i, c) in pads.enumerated() {
-            let s = slots[i]
-            let doomed = i == n - 1 && n > 1
-            let w = s.w * grow * lush * (1 - f.wilt * 0.15), h = s.h * lush * (1 - f.droop * 0.2)
-            var color = f.tint(padBase)
-            if doomed { color = color.blended(withFraction: f.wilt * 0.7, of: Config.witheredColor) ?? color }
-            if season == .autumn {
-                // 안쪽 묵은 솔잎: 잎뭉치 아래로 누런 솔잎이 비친다
-                ctx.setStrokeColor(NSColor(calibratedRed: 0.82, green: 0.66, blue: 0.3, alpha: 1).cgColor); ctx.setLineWidth(1.6)
-                for k in 0..<6 {
-                    let x = c.x + (CGFloat(k) - 2.5) * w * 0.15
-                    ctx.move(to: CGPoint(x: x, y: c.y - h * 0.2)); ctx.addLine(to: CGPoint(x: x + (k % 2 == 0 ? -2.5 : 2.5), y: c.y - h * 0.2 - 5)); ctx.strokePath()
-                }
-            }
-            drawPad(ctx, at: c, w: w, h: h, color: color,
-                    line: Config.leafLine.blended(withFraction: f.wilt * 0.6, of: Config.potLine) ?? Config.leafLine, needles: true)
-            if season == .autumn {
-                // 겉에도 누런 솔잎 몇 가닥
-                ctx.setStrokeColor(NSColor(calibratedRed: 0.88, green: 0.72, blue: 0.32, alpha: 1).cgColor); ctx.setLineWidth(1.2)
-                for k in [-0.3, 0.05, 0.28] as [CGFloat] {
-                    let x = c.x + w * k
-                    ctx.move(to: CGPoint(x: x, y: c.y - 1)); ctx.addLine(to: CGPoint(x: x - 3, y: c.y + 3)); ctx.strokePath()
-                    ctx.move(to: CGPoint(x: x, y: c.y - 1)); ctx.addLine(to: CGPoint(x: x + 3, y: c.y + 3)); ctx.strokePath()
-                }
-            }
-            if season == .winter { drawSnowCap(ctx, at: c, w: w, h: h) }
-            if growth.flower || season == .spring {
-                // 새순(솔순): 잎뭉치 위로 솟은 연두색 촛대
-                ctx.setStrokeColor(NSColor(calibratedRed: 0.78, green: 0.86, blue: 0.5, alpha: 1).cgColor); ctx.setLineWidth(3)
-                for k in [-0.25, 0.1, 0.32] as [CGFloat] {
-                    ctx.move(to: CGPoint(x: c.x + s.w * k, y: c.y + s.h * 0.45)); ctx.addLine(to: CGPoint(x: c.x + s.w * k, y: c.y + s.h * 0.45 + 6)); ctx.strokePath()
-                }
-            }
-        }
-        // 열매: 잎뭉치 아래에 매달린다
-        for i in 0..<min(growth.fruit, min(3, pads.count)) {
-            let c = pads[i]
-            let at = CGPoint(x: c.x + (i % 2 == 0 ? 8 : -8), y: c.y - slots[i].h * 0.45 - 6)
-            // 솔방울
-            let cone = CGPath(ellipseIn: CGRect(x: at.x - 4.5, y: at.y - 6, width: 9, height: 12), transform: nil)
-            fillStroke(ctx, cone, NSColor(calibratedRed: 0.6, green: 0.42, blue: 0.24, alpha: 1), width: 1.2)
-            ctx.setStrokeColor(barkLine.withAlphaComponent(0.6).cgColor); ctx.setLineWidth(0.9)
-            for y in [CGFloat(-2.5), 1, 4] { ctx.move(to: CGPoint(x: at.x - 3.5, y: at.y + y)); ctx.addLine(to: CGPoint(x: at.x + 3.5, y: at.y + y - 1.5)); ctx.strokePath() }
-        }
-        if season == .spring {
-            // 송홧가루: 노란 가루가 잎뭉치 둘레에서 살랑 떠다닌다
-            ctx.setFillColor(NSColor(calibratedRed: 0.98, green: 0.86, blue: 0.3, alpha: 0.85).cgColor)
-            for k in 0..<10 {
-                let phase = (time * 0.12 + CGFloat(k) * 0.29).truncatingRemainder(dividingBy: 1)
-                let base = pads[k % pads.count]
-                let x = base.x - 20 + CGFloat((k * 31) % 40) + sin(time * 0.8 + CGFloat(k)) * 8 + phase * 30
-                let y = base.y + 10 + sin(time * 0.6 + CGFloat(k) * 2) * 10 - phase * 20
-                let r: CGFloat = 1.2 + CGFloat(k % 3) * 0.5
-                ctx.fillEllipse(in: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2))
-            }
-        } else if season == .autumn {
-            // 떨어지는 갈색 솔잎 (두 가닥이 붙은 V자)
-            ctx.setStrokeColor(NSColor(calibratedRed: 0.66, green: 0.46, blue: 0.24, alpha: 0.9).cgColor); ctx.setLineWidth(1.1)
-            for k in 0..<5 {
-                let phase = (time * 0.13 + CGFloat(k) * 0.21).truncatingRemainder(dividingBy: 1)
-                let x = -45 + CGFloat((k * 41) % 90) + sin(time * 1.2 + CGFloat(k)) * 6
-                let y = 140 - phase * 80
-                ctx.saveGState(); ctx.translateBy(x: x, y: y); ctx.rotate(by: time * 1.5 + CGFloat(k))
-                ctx.move(to: CGPoint(x: -3, y: 4)); ctx.addLine(to: .zero); ctx.addLine(to: CGPoint(x: 3, y: 4)); ctx.strokePath()
-                ctx.restoreGState()
-            }
-        }
-        let apex = pads.first ?? p3
-        return PlantShape(tip: apex, top: apex.y + (season == .winter ? 20 : 16), along: trunk)
-    }
-
     /// 지금 식물을 어느 철 모습으로 그릴지 (화분 메뉴에서 고정할 수 있다)
     func plantSeason(_ sc: Scene) -> PlantSeason {
         PlantSeason.resolve(pinned: growth.pinnedSeason, season: sc.season,
@@ -4115,7 +6309,7 @@ final class Pet: NSObject {
         let autumn = decor && ps.season == .autumn
         let droop = f.droop * 6
 
-        let trunk = bez(CGPoint(x: 6, y: 55), CGPoint(x: -34, y: 72), CGPoint(x: 30 + lean * 6, y: 92 * grow),
+        let trunk = bez(CGPoint(x: 3, y: 55), CGPoint(x: -16, y: 80), CGPoint(x: 30 + lean * 6, y: 92 * grow),
                         CGPoint(x: -6 + lean * 14, y: 55 + 63 * grow - droop))
         func along(_ t: CGFloat) -> CGPoint { trunk[min(trunk.count - 1, max(0, Int((t * CGFloat(trunk.count - 1)).rounded())))] }
         let shift = CGPoint(x: lean * 12, y: -droop)
@@ -4155,16 +6349,13 @@ final class Pet: NSObject {
                 let wither = i == shown.count - 1 && shown.count > 2 ? f.wilt : 0
                 let r = 5 * (1 - f.wilt * 0.15)
                 let center = CGPoint(x: c.x + sin(time * 0.9 + CGFloat(i)) * 0.8, y: c.y + 3 - f.droop * 4)
-                let shade = NSColor(calibratedRed: 1, green: 0.74, blue: 0.83, alpha: 0.9)
-                ctx.setFillColor((shade.blended(withFraction: wither * 0.6, of: Config.witheredColor) ?? shade).cgColor)
-                ctx.fillEllipse(in: CGRect(x: center.x - 11, y: center.y - 8, width: 22, height: 16))
-                for k in 0..<6 {
-                    let a = CGFloat(k) / 6 * 2 * .pi + CGFloat(i)
-                    drawSakura(ctx, at: CGPoint(x: center.x + cos(a) * 8.5, y: center.y + sin(a) * 6), r: r,
-                               rot: CGFloat(i * 6 + k), deep: (i + k) % 3 == 0, wither: wither)
+                // 송이 모양은 바람에 흔들려도 그대로라, 한 번 그려 둔 그림을 옮겨 붙인다 (꽃잎 수백 장을 매 프레임 다시 그리지 않도록)
+                let box = Pet.sakuraClusterBox
+                if let image = sakuraCluster(ctx, i: i, r: r, wither: wither) {
+                    ctx.draw(image, in: box.offsetBy(dx: center.x, dy: center.y))
+                } else {
+                    drawSakuraCluster(ctx, at: center, i: i, r: r, wither: wither)
                 }
-                drawSakura(ctx, at: CGPoint(x: center.x - 2.5, y: center.y + 1), r: r * 1.05, rot: CGFloat(i), wither: wither)
-                drawSakura(ctx, at: CGPoint(x: center.x + 3, y: center.y - 1.5), r: r, rot: CGFloat(i + 2), deep: true, wither: wither)
             }
         } else {
             // 잎뭉치: 동그란 덩어리 다섯이 겹친 송이
@@ -4200,8 +6391,9 @@ final class Pet: NSObject {
                 }
             }
         }
+        // 흙 위 꽃잎과 흩날리는 꽃잎은 봄에만 (꽃이 핀 뒤 여름·가을까지 송이를 달고 있어도 꽃잎은 날리지 않는다)
         let spring = decor && ps.season == .spring && !bare
-        if bloom || spring {
+        if spring {
             petalCarpet(ctx)
             // 봄바람에 휘날리는 벚꽃잎: 오른쪽으로 비스듬히 흘러가며 뱅글뱅글 돈다
             for k in 0..<12 {
@@ -4213,6 +6405,44 @@ final class Pet: NSObject {
         }
         let tip = shown.max(by: { $0.y < $1.y }) ?? trunk.last!
         return PlantShape(tip: tip, top: tip.y + (bloom ? 22 : 16), along: along)
+    }
+
+    /// 벚꽃 송이 하나: 연분홍 그늘 위에 꽃 여덟 송이 (바깥 고리 여섯 → 안쪽 둘)
+    func drawSakuraCluster(_ ctx: CGContext, at center: CGPoint, i: Int, r: CGFloat, wither: CGFloat) {
+        let shade = NSColor(calibratedRed: 1, green: 0.74, blue: 0.83, alpha: 0.9)
+        ctx.setFillColor((shade.blended(withFraction: wither * 0.6, of: Config.witheredColor) ?? shade).cgColor)
+        ctx.fillEllipse(in: CGRect(x: center.x - 11, y: center.y - 8, width: 22, height: 16))
+        for k in 0..<6 {
+            let a = CGFloat(k) / 6 * 2 * .pi + CGFloat(i)
+            drawSakura(ctx, at: CGPoint(x: center.x + cos(a) * 8.5, y: center.y + sin(a) * 6), r: r,
+                       rot: CGFloat(i * 6 + k), deep: (i + k) % 3 == 0, wither: wither)
+        }
+        drawSakura(ctx, at: CGPoint(x: center.x - 2.5, y: center.y + 1), r: r * 1.05, rot: CGFloat(i), wither: wither)
+        drawSakura(ctx, at: CGPoint(x: center.x + 3, y: center.y - 1.5), r: r, rot: CGFloat(i + 2), deep: true, wither: wither)
+    }
+
+    /// 송이 그림이 들어가는 칸 (송이 가운데 기준)
+    static let sakuraClusterBox = CGRect(x: -20, y: -18, width: 40, height: 36)
+
+    /// 송이 그림을 화면 해상도의 비트맵으로 한 번 그려 두고 다시 쓴다. 시든 정도·크기는 잘게 나눠 열쇠로 삼는다.
+    /// (CGLayer 는 창에 그릴 때 그리기 명령으로 남아 매 프레임 다시 칠해지므로 픽셀로 굳힌 CGImage 를 쓴다)
+    func sakuraCluster(_ ctx: CGContext, i: Int, r: CGFloat, wither: CGFloat) -> CGImage? {
+        let m = ctx.userSpaceToDeviceSpaceTransform
+        let scale = (max(1, hypot(m.a, m.b)) * 4).rounded(.up) / 4
+        let rq = (r * 20).rounded() / 20, wq = (wither * 20).rounded() / 20
+        let key = "\(i)|\(rq)|\(wq)|\(scale)"
+        if let layer = sakuraClusterCache[key] { return layer }
+        let box = Pet.sakuraClusterBox
+        guard let lc = CGContext(data: nil, width: Int((box.width * scale).rounded(.up)), height: Int((box.height * scale).rounded(.up)),
+                                 bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        lc.scaleBy(x: scale, y: scale)
+        lc.translateBy(x: -box.minX, y: -box.minY)
+        drawSakuraCluster(lc, at: .zero, i: i, r: rq, wither: wq)
+        guard let image = lc.makeImage() else { return nil }
+        if sakuraClusterCache.count >= 64 { sakuraClusterCache.removeAll() }
+        sakuraClusterCache[key] = image
+        return image
     }
 
     /// 벚꽃 한 송이: 끝이 V자로 갈라진 꽃잎 다섯 장. wither(0~1)만큼 시든 빛이 돈다
@@ -4264,20 +6494,43 @@ final class Pet: NSObject {
         let barkBase = NSColor(calibratedRed: 0.42, green: 0.24, blue: 0.22, alpha: 1)
         let bark = barkBase.blended(withFraction: fade, of: NSColor(calibratedWhite: 0.55, alpha: 1)) ?? barkBase
         let line = NSColor(calibratedRed: 0.25, green: 0.13, blue: 0.12, alpha: 1)
-        ctx.setLineCap(.round)
+        guard pts.count > 1 else { return }
+        // 점마다 굵기가 다른 줄기를 선 조각 여럿이 아니라 외곽선 하나로 만들어 한 번에 칠한다 (테두리 한 번, 껍질 한 번)
+        let last = pts.count - 1
+        func width(_ i: Int) -> CGFloat { w0 + (w1 - w0) * CGFloat(min(i, last - 1)) / CGFloat(last) }
+        let normals: [CGPoint] = (0...last).map { i in
+            let a = pts[max(0, i - 1)], b = pts[min(last, i + 1)]
+            let dx = b.x - a.x, dy = b.y - a.y, len = max(0.0001, hypot(dx, dy))
+            return CGPoint(x: -dy / len, y: dx / len)
+        }
         for pass in 0..<2 {
-            ctx.setStrokeColor((pass == 0 ? line : bark).cgColor)
-            for i in 0..<(pts.count - 1) {
-                let t = CGFloat(i) / CGFloat(pts.count - 1)
-                ctx.setLineWidth(w0 + (w1 - w0) * t + (pass == 0 ? 3 : 0))
-                ctx.move(to: pts[i]); ctx.addLine(to: pts[i + 1]); ctx.strokePath()
+            let extra: CGFloat = pass == 0 ? 3 : 0
+            let outline = CGMutablePath()
+            for i in 0...last {
+                let h = (width(i) + extra) / 2
+                let p = CGPoint(x: pts[i].x + normals[i].x * h, y: pts[i].y + normals[i].y * h)
+                if i == 0 { outline.move(to: p) } else { outline.addLine(to: p) }
             }
+            let endAngle = atan2(normals[last].y, normals[last].x)
+            outline.addArc(center: pts[last], radius: (width(last) + extra) / 2, startAngle: endAngle, endAngle: endAngle - .pi, clockwise: true)
+            for i in stride(from: last, through: 0, by: -1) {
+                let h = (width(i) + extra) / 2
+                outline.addLine(to: CGPoint(x: pts[i].x - normals[i].x * h, y: pts[i].y - normals[i].y * h))
+            }
+            let startAngle = atan2(-normals[0].y, -normals[0].x)
+            outline.addArc(center: pts[0], radius: (width(0) + extra) / 2, startAngle: startAngle, endAngle: startAngle - .pi, clockwise: true)
+            outline.closeSubpath()
+            ctx.setFillColor((pass == 0 ? line : bark).cgColor); ctx.addPath(outline); ctx.fillPath()
         }
+        // 가로 피목 줄도 한 번에
+        let marks = CGMutablePath()
+        for i in stride(from: 1, to: last, by: 2) {
+            let t = CGFloat(i) / CGFloat(last), half = (w0 + (w1 - w0) * t) * 0.3
+            marks.move(to: CGPoint(x: pts[i].x - half, y: pts[i].y)); marks.addLine(to: CGPoint(x: pts[i].x + half, y: pts[i].y))
+        }
+        ctx.setLineCap(.round)
         ctx.setStrokeColor(NSColor(calibratedRed: 0.8, green: 0.64, blue: 0.58, alpha: 0.85).cgColor); ctx.setLineWidth(1.1)
-        for i in stride(from: 1, to: pts.count - 1, by: 2) {
-            let t = CGFloat(i) / CGFloat(pts.count - 1), half = (w0 + (w1 - w0) * t) * 0.3
-            ctx.move(to: CGPoint(x: pts[i].x - half, y: pts[i].y)); ctx.addLine(to: CGPoint(x: pts[i].x + half, y: pts[i].y)); ctx.strokePath()
-        }
+        ctx.addPath(marks); ctx.strokePath()
     }
 
     /// 3차 베지어 곡선을 n등분한 점들
@@ -4286,51 +6539,6 @@ final class Pet: NSObject {
             let t = CGFloat(i) / CGFloat(n), u = 1 - t
             return CGPoint(x: u * u * u * p0.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * p3.x,
                            y: u * u * u * p0.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * p3.y)
-        }
-    }
-
-    /// 겨울 소나무: 잎뭉치 봉우리마다 소복이 얹힌 눈
-    func drawSnowCap(_ ctx: CGContext, at c: CGPoint, w: CGFloat, h: CGFloat) {
-        let cap = CGMutablePath()
-        for k in 0..<4 {
-            let x = c.x + (CGFloat(k) - 1.5) * w * 0.24
-            let y = c.y + h * 0.32 + (k % 2 == 0 ? 0 : 3)
-            cap.addEllipse(in: CGRect(x: x - w * 0.15, y: y - 2, width: w * 0.3, height: h * 0.4))
-        }
-        cap.addRoundedRect(in: CGRect(x: c.x - w * 0.42, y: c.y + h * 0.26, width: w * 0.84, height: h * 0.2), cornerWidth: 3, cornerHeight: 3)
-        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-        ctx.setStrokeColor(NSColor(calibratedRed: 0.7, green: 0.8, blue: 0.92, alpha: 1).cgColor); ctx.setLineWidth(2.2); ctx.addPath(cap); ctx.strokePath()
-        ctx.setFillColor(NSColor.white.cgColor); ctx.addPath(cap); ctx.fillPath()
-        ctx.endTransparencyLayer()
-    }
-
-    /// 분재 잎뭉치: 둥근 봉우리 네 개를 겹친 구름 모양. 소나무는 솔잎 결을 긋는다
-    func drawPad(_ ctx: CGContext, at c: CGPoint, w: CGFloat, h: CGFloat, color: NSColor, line: NSColor, needles: Bool) {
-        let pad = CGMutablePath()
-        pad.addEllipse(in: CGRect(x: c.x - w / 2, y: c.y - h * 0.45, width: w, height: h * 0.7))
-        for k in 0..<4 {
-            let x = c.x + (CGFloat(k) - 1.5) * w * 0.24
-            let y = c.y + (k % 2 == 0 ? 0 : 3)
-            pad.addEllipse(in: CGRect(x: x - w * 0.19, y: y - h * 0.4, width: w * 0.38, height: h * 0.85))
-        }
-        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-        ctx.setStrokeColor(line.cgColor); ctx.setLineWidth(3.4); ctx.addPath(pad); ctx.strokePath()   // 바깥선만 남도록 굵게 긋고
-        ctx.setFillColor(color.cgColor); ctx.addPath(pad); ctx.fillPath()
-        ctx.endTransparencyLayer()
-        let light = color.blended(withFraction: 0.3, of: .white) ?? color
-        ctx.setStrokeColor(light.cgColor); ctx.setLineWidth(1.1)
-        if needles {
-            for k in 0..<7 {
-                let x = c.x + (CGFloat(k) - 3) * w * 0.12
-                let y = c.y + (k % 2 == 0 ? 1 : 4)
-                ctx.move(to: CGPoint(x: x, y: y)); ctx.addLine(to: CGPoint(x: x - 3, y: y + 4)); ctx.strokePath()
-                ctx.move(to: CGPoint(x: x, y: y)); ctx.addLine(to: CGPoint(x: x + 3, y: y + 4)); ctx.strokePath()
-            }
-        } else {
-            ctx.setFillColor(light.cgColor)
-            for k in 0..<5 {
-                ctx.fillEllipse(in: CGRect(x: c.x + (CGFloat(k) - 2) * w * 0.17 - 1.5, y: c.y + (k % 2 == 0 ? 2 : -1), width: 3, height: 3))
-            }
         }
     }
 
@@ -4562,7 +6770,7 @@ final class HotKey {
 
 // MARK: - 발표·화면 공유 감지
 
-/// 창 목록(이름은 보지 않고 위치·층·주인 앱만)으로 발표·전체화면·화면 공유를 알아챈다. 화면 기록 권한이 필요 없다
+/// 창 목록(이름은 보지 않고 위치·층·주인 앱만)으로 발표·전체화면·화면 공유를, 디스플레이 설정으로 미러링을 알아챈다. 화면 기록 권한이 필요 없다
 enum PresentationDetector {
     /// 화면 공유 중에 화면 전체를 테두리로 덮는 앱들
     static let sharingApps = ["zoom.us", "Microsoft Teams", "Slack", "Webex", "Cisco Webex Meetings", "Discord", "Around", "Tuple", "Pop"]
@@ -4593,10 +6801,17 @@ enum PresentationDetector {
         return CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
     }
 
+    /// 화면 미러링 중인지: 프로젝터·TV에 HDMI 로 같은 화면을 띄우거나 AirPlay 로 미러링하면 그 화면이 미러 묶음에 든다
+    static func isMirrored(_ screen: NSScreen) -> Bool {
+        guard let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else { return false }
+        return CGDisplayIsInMirrorSet(id) != 0
+    }
+
     static func check(petCenter: CGPoint) -> Bool {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(petCenter) }) ?? NSScreen.main,
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
         else { return false }
+        if isMirrored(screen) { return true }
         return isPresenting(windows: list, screen: cgFrame(of: screen), ownPID: ProcessInfo.processInfo.processIdentifier,
                             frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
     }
@@ -4749,16 +6964,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var sleepItem: NSMenuItem!
     var termSource: DispatchSourceSignal?
     var nextMeetingItem: NSMenuItem!
+    var todayItem: NSMenuItem!
+    var workItem: NSMenuItem!
     var focusItem: NSMenuItem!
     var hideItem: NSMenuItem!
     var growthItem: NSMenuItem!
     var waterItem: NSMenuItem!
     var hotKey: HotKey?
-    // 하위 메뉴: 내 화분(돌보기) · 꾸미기(모습) · 알림·일과 · 설정. 메뉴를 열 때마다 새로 채운다
+    // 하위 메뉴는 내 화분(돌보기) 하나. 메뉴를 열 때마다 새로 채운다. 나머지 설정은 설정 창에서
     let potMenu = NSMenu()
-    let decorMenu = NSMenu()
-    let routineMenu = NSMenu()
-    let settingsMenu = NSMenu()
+    lazy var settings = SettingsModel(app: self)
+    var settingsWindow: NSWindow?
+    var dexWindow: NSWindow?
+    var uninstalling = false   // 지우는 중이면 끌 때 상태를 다시 저장하지 않는다
     let meetings = MeetingWatcher()
     let weather = WeatherService()
     let cpu = CPUMeter()
@@ -4787,7 +7005,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         termSource = source
 
         meetings.onAlert = { [weak self] event in
-            guard self?.pet.restDay == false else { return }   // 쉬는 날엔 회의 알림도 쉰다
+            guard self?.pet.offDuty == false else { return }   // 쉬는 날·출근 모드 끔이면 회의 알림도 쉰다
             self?.pet.announceMeeting(title: event.title ?? "회의", start: event.startDate)
         }
         meetings.hidden = pet.look.calendarsOff
@@ -4809,6 +7027,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.statusItem.button?.title = alerted ? "🌿📅" : "🌿"
         }
 
+        // 예전 '서울'(시청 기준)을 고른 사람은 '서울 강남'으로 옮긴다
+        if pet.look.city == "서울", let p = WeatherService.presets.first(where: { $0.name == "서울 강남" }) {
+            pet.look.city = p.name
+            pet.look.lat = p.lat
+            pet.look.lon = p.lon
+            pet.look.save()
+        }
         weather.lat = pet.look.lat
         weather.lon = pet.look.lon
         weather.onUpdate = { [weak self] w in
@@ -4839,7 +7064,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKey = HotKey(keyCode: kVK_ANSI_L, modifiers: cmdKey | optionKey) { [weak self] in self?.toggleHidden() }
     }
 
-    /// 메뉴바 메뉴: 상태 한 줄 → 자주 하는 일 → 일정 → 하위 메뉴 넷 → 종료
+    /// 메뉴바 메뉴: 상태 한 줄 → 자주 하는 일 → 일정 → 내 화분 · 설정 창 → 종료
     func buildMenu() -> NSMenu {
         let menu = NSMenu()
         menu.delegate = self
@@ -4856,21 +7081,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         focusItem = menu.addItem(withTitle: "🎯 집중 25분", action: #selector(toggleFocus), keyEquivalent: "")
         focusItem.target = self
-        menu.addItem(withTitle: "📋 오늘 일정 보기 (더블클릭)", action: #selector(showToday), keyEquivalent: "").target = self
+        workItem = menu.addItem(withTitle: "💼 출근 모드", action: #selector(toggleWork), keyEquivalent: "")
+        workItem.target = self
+        todayItem = menu.addItem(withTitle: "📋 오늘 일정 보기 (더블클릭)", action: #selector(showToday), keyEquivalent: "")
+        todayItem.target = self
         nextMeetingItem = menu.addItem(withTitle: "📅 다음 회의", action: #selector(openCalendarSettings), keyEquivalent: "")
         nextMeetingItem.target = self
         menu.addItem(.separator())
-        for (title, sub) in [("🪴 내 화분", potMenu), ("🎀 꾸미기", decorMenu), ("⏰ 알림·일과", routineMenu), ("⚙️ 설정", settingsMenu)] {
-            sub.autoenablesItems = false
-            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
-        }
+        potMenu.autoenablesItems = false
+        menu.addItem(withTitle: "🪴 내 화분", action: nil, keyEquivalent: "").submenu = potMenu
+        menu.addItem(withTitle: "⚙️ 설정…", action: #selector(openSettings), keyEquivalent: ",").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "잎새 보내기 (종료)", action: #selector(quit), keyEquivalent: "q").target = self
         return menu
     }
 
     func monitor() {
-        pet.updateSlack(pet.look.slackOn ? SlackBadge.read() : nil)
+        pet.updateSlack(pet.look.slackOn && pet.look.workOn ? SlackBadge.read() : nil)
         pet.updateBattery(PowerMeter.battery())
         // CPU 가 85% 넘게 10초 이상 이어지면 바쁘다
         if let use = cpu.sample() {
@@ -4885,15 +7112,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let left = pet.focusMinutesLeft {
             focusItem.title = "🎯 집중 끝내기 (\(left)분 남음)"
         } else {
-            focusItem.title = "🎯 집중 \(Int(Config.focusLength / 60))분"
+            let m = Pet.focusStep(pet.look.focusMinutes)
+            focusItem.title = "🎯 집중 \(m)분 · 끝나면 ☀️ 햇빛 \(m / 25)개"
         }
         growthItem.title = AppDelegate.growthLine(pet.growth)
         waterItem.title = AppDelegate.waterTitle(hunger: pet.hunger, rate: pet.growth.species.thirstRate,
                                                  restDay: pet.restDay, neglect: pet.growth.neglect)
         rebuildPotMenu()
-        rebuildDecorMenu()
-        rebuildRoutineMenu()
-        rebuildSettingsMenu()
+        workItem.state = pet.look.workOn ? .on : .off
+        todayItem.isHidden = !pet.look.workOn
+        nextMeetingItem.isHidden = !pet.look.workOn
         if !meetings.authorized {
             nextMeetingItem.title = "📅 캘린더 접근 허용하기…"
             nextMeetingItem.isEnabled = true
@@ -4906,8 +7134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// 꾸미기 하위 메뉴: 소품(잠긴 것은 조건 표시), 모습 켜고 끄기, 날씨 지역, 생일
-    /// "🌵 선인장 2대째 · 잎 4장 · 🌸 · 🍅 2 · 연속 5일 · ☀️ 1/4 · 💧 과습"
+    /// "🌵 선인장 2대째 · 잎 4장 · 🌸 · 🍅 2 · 연속 5일 · ☀️ 집중 1/4 · 💧 과습"
     /// "약 20분" · "약 3시간" · "약 2일"
     static func roughly(_ secs: Double) -> String {
         let mins = max(1, Int((secs / 60).rounded()))
@@ -4939,45 +7166,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return "💧 물 주기 · \(gauge) \(state)"
     }
 
+    /// growthLine 에 보여 줄, 쉬고 있는 원래 식물 (꺼낸 도감 꽃이 있을 때)
+    static var keptForLine: Growth? { (NSApp.delegate as? AppDelegate)?.pet?.kept }
+
     static func growthLine(_ g: Growth) -> String {
-        var parts = ["\(g.species.emoji) \(g.species.title)\(g.generation > 1 ? " \(g.generation)대째" : "")"]
+        var parts = ["\(g.emoji) \(g.title)\(g.generation > 1 ? " \(g.generation)대째" : "")"]
         let branchy = g.species == .cactus || g.species.isBonsai
         parts.append("\(branchy ? "가지" : "잎") \(g.leaves)\(branchy ? "개" : "장")")
-        if g.flower { parts.append("🌸") }
-        if g.fruit > 0 { parts.append("\(g.species == .tomato ? "🍅" : "🌰") \(g.fruit)") }
+        if g.isBud { parts.append("✨ 꽃봉오리") } else if g.flower { parts.append("🌸") }
+        if let k = AppDelegate.keptForLine { parts.append("🌱 \(k.title) 쉬는 중") }
+        if g.species == .sprout, g.bloom == nil, !g.flower {   // 꽃봉오리까지 물 준 날: 5일이면 꽃봉오리
+            parts.append("🌼 꽃봉오리까지 \(g.budDays)/5")
+        }
+        if g.fruit > 0 { parts.append("🌰 \(g.fruit)") }
         parts.append("연속 \(g.streak)일")
-        parts.append("☀️ \(g.sun % 4)/4")
+        let sproutSunDone = g.species == .sprout && g.bloom == nil && !g.flower && !g.canSunBoost(today: Pet.dayFormat.string(from: Date()))
+        parts.append(sproutSunDone ? "☀️ 오늘 앞당김 끝" : "☀️ 집중 \(g.sun % 4)/4")
         if g.soggy >= 0.4 { parts.append("💧 과습") }
-        if g.needsRepot { parts.append("🪴 좁아요") }
         return parts.joined(separator: " · ")
     }
 
-    /// 내 화분: 열매 따기 · 분갈이 · 씨앗 심기 → 다른 식물 키우기 (식물 목록은 하위 메뉴)
+    /// 내 화분: 열매 따기 · 씨앗 심기 → 다른 식물 키우기 (식물 목록은 하위 메뉴)
     func rebuildPotMenu() {
         potMenu.removeAllItems()
         let g = pet.growth
+        if let k = pet.kept {
+            potMenu.addItem(withTitle: "🌱 키우던 \(k.emoji) \(k.title)\(Korean.hasBatchim(k.title) ? "으로" : "로") 돌아가기 · \(g.title)\(Korean.hasBatchim(g.title) ? "은" : "는") 도감에 그대로",
+                            action: #selector(restoreKept), keyEquivalent: "").target = self
+            potMenu.addItem(.separator())
+        }
+        if g.isBud {
+            potMenu.addItem(withTitle: "✨ 진화하기 · 꽃봉오리가 터질 것 같아요", action: #selector(evolve), keyEquivalent: "").target = self
+            potMenu.addItem(.separator())
+        }
         let fruit = potMenu.addItem(withTitle: g.fruit > 0 ? "🧺 열매 따기 · \(g.fruit)개 (잎새를 눌러도 돼요)" : "🧺 딸 열매 없음",
                                     action: #selector(harvest), keyEquivalent: "")
         fruit.target = self
         fruit.isEnabled = g.fruit > 0
-        let potNames = PotDesign.stageNames
-        let repot = potMenu.addItem(withTitle: g.potSize >= 2 ? "🪴 분갈이 끝 (큰 화분)"
-                                    : "🪴 분갈이하기 (\(potNames[g.potSize]) → \(potNames[g.potSize + 1]))\(g.needsRepot ? " ← 좁아요!" : "")",
-                                    action: #selector(repot), keyEquivalent: "")
-        repot.target = self
-        repot.isEnabled = g.potSize < 2
+        let sproutBud = g.species == .sprout && g.bloom == nil && !g.flower
+        let sunNext = sproutBud ? (g.canSunBoost(today: pet.dayString(Date())) ? "4개 모이면 꽃봉오리가 하루 당겨져요" : "오늘은 다 당겼어요 (키만 커요)")
+            : g.leaves < 5 ? "4개 모이면 새 잎" : !g.flower && g.species != .sprout ? "4개 모이면 꽃" : "많이 받을수록 키가 커요"
+        let sunInfo = potMenu.addItem(withTitle: "☀️ 햇빛 \(g.sun % 4)/4 · 집중 25분마다 하나, \(sunNext)",
+                                      action: nil, keyEquivalent: "")
+        sunInfo.isEnabled = false
         let sow = potMenu.addItem(withTitle: g.seeds > 0 ? "🌰 씨앗 심기 · \(g.generation + 1)대째 시작, 더 빨리 자라요 (씨앗 \(g.seeds)개)" : "🌰 씨앗 없음 (열매를 따면 생겨요)",
                                   action: #selector(sowSeed), keyEquivalent: "")
         sow.target = self
-        sow.isEnabled = g.seeds > 0
+        sow.isEnabled = g.seeds > 0 && pet.kept == nil
+        if pet.kept != nil { sow.title = "🌰 씨앗 심기는 키우던 식물로 돌아가서 (씨앗 \(g.seeds)개)" }
         potMenu.addItem(.separator())
 
         let speciesMenu = NSMenu()
         speciesMenu.autoenablesItems = false
+        let cur = pet.kept ?? g   // 도감 꽃을 꺼내 둔 동안은 쉬고 있는 원래 식물 기준
         for s in Species.allCases {
             let item: NSMenuItem
             if pet.isOpen(s) {
-                let kept = s == g.species ? g : pet.garden[s.rawValue]
+                let kept = s == cur.species ? cur : pet.garden[s.rawValue]
                 let note = kept.map { "잎 \($0.leaves) · 연속 \($0.streak)일" } ?? "새로 심기"
                 item = speciesMenu.addItem(withTitle: "\(s.emoji) \(s.title) — \(s.intro) (\(note))", action: #selector(chooseSpecies(_:)), keyEquivalent: "")
             } else {
@@ -4989,18 +7234,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             item.target = self
             item.representedObject = s.rawValue
-            item.state = s == g.species ? .on : .off
+            item.state = s == cur.species ? .on : .off
         }
-        potMenu.addItem(withTitle: "🌱 다른 식물 키우기 · 지금 \(g.species.emoji) \(g.species.title)", action: nil, keyEquivalent: "").submenu = speciesMenu
+        potMenu.addItem(withTitle: "🌱 다른 식물 키우기 · 지금 \(g.emoji) \(g.title)", action: nil, keyEquivalent: "").submenu = speciesMenu
+        potMenu.addItem(withTitle: "📖 새싹 도감 · \(Dex.countLine(Dex.load()))…", action: #selector(openDex), keyEquivalent: "").target = self
     }
 
     /// 지금 키우는 식물의 철 모습을 고정하거나(봄·여름·가을·겨울) 시간 따라가기로 되돌린다
-    @objc func lockSeason(_ sender: NSMenuItem) {
-        let season = (sender.representedObject as? String).flatMap(Season.init(rawValue:))
+    func lockSeason(_ season: Season?) {
         pet.growth.pinnedSeason = season
         pet.saveState()
         pet.say(season.map { "\($0.label) 모습으로 있을게요" } ?? "🕰 계절 따라 모습을 바꿀게요", duration: 5)
-        rebuildDecorMenu()
     }
 
     /// 지금 키우는 식물의 이름표 이름. 화분마다 따로 저장돼 다른 식물로 바꿔도 각자 이름을 지닌다
@@ -5019,7 +7263,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         pet.saveState()
         pet.say("🪧 이제 내 이름은 '\(pet.growth.tagName)'!\(note)", duration: 6)
-        rebuildDecorMenu()
     }
 
     /// 잠긴 식물을 씨앗 하나로 열기 (확인을 받고)
@@ -5044,218 +7287,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let raw = sender.representedObject as? String, let s = Species(rawValue: raw) else { return }
         pet.switchSpecies(s)
     }
-    /// 분갈이: 옮길 수 있을 때 새 화분 디자인을 고르게 한 뒤 옮긴다 (지금 디자인이 기본값)
-    @objc func repot() {
-        let g = pet.growth
-        guard g.potSize < 2, g.needsRepot else { pet.repotPlant(); return }   // 못 옮기는 까닭은 잎새가 말해 준다
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "\(PotDesign.stageNames[g.potSize + 1])으로 분갈이할까요?"
-        alert.informativeText = "옮겨 심을 화분을 골라 주세요. 크기는 그대로고, 단계 표시(띠·받침)가 붙어요."
-        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 220, height: 26), pullsDown: false)
-        for d in PotDesign.allCases { popup.addItem(withTitle: d.name); popup.lastItem?.representedObject = d.rawValue }
-        popup.selectItem(withTitle: g.pot.name)
-        alert.accessoryView = popup
-        alert.addButton(withTitle: "옮기기")
-        alert.addButton(withTitle: "취소")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        if let raw = popup.selectedItem?.representedObject as? String, let d = PotDesign(rawValue: raw) { pet.growth.pot = d }
-        pet.repotPlant()
+    /// 도감 꽃으로 화분을 바꾸거나 (nil 이면) 키우던 식물로 돌아간다
+    func showBloom(_ b: Bloom?) {
+        if let b { pet.showBloom(b) } else { pet.restoreKept() }
+        settings.refresh()
     }
+    @objc func restoreKept() { showBloom(nil) }
 
-    @objc func choosePot(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let d = PotDesign(rawValue: raw) else { return }
+    func choosePot(_ d: PotDesign) {
         pet.growth.pot = d
         pet.saveState()
         pet.say("🏺 \(d.name)\(Korean.hasBatchim(d.name) ? "으로" : "로") 바꿨어요!", duration: 5)
-        rebuildDecorMenu()
     }
     @objc func harvest() { pet.pet() }
+    @objc func evolve() { pet.evolve() }
     @objc func sowSeed() {
         let g = pet.growth
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "씨앗을 심을까요?"
         var next = g; next.generation += 1
-        alert.informativeText = "지금 \(g.species.title)\(Korean.hasBatchim(g.species.title) ? "은" : "는") 씨앗에게 자리를 내주고, \(next.generation)대째가 작은 화분에서 새로 자라요. 잎·꽃·연속 기록은 처음부터 시작해요.\n\n대를 이은 만큼 더 빨리 자라요: 새 잎은 \(next.leafEvery(winter: false))일마다, 꽃은 연속 \(next.bloomAt)일, 열매는 연속 \(next.fruitAt)일부터. (지금 \(g.leafEvery(winter: false))일 · \(g.bloomAt)일 · \(g.fruitAt)일)\n씨앗은 아직 안 키워 본 식물을 여는 데도 쓸 수 있어요."
+        let growText = g.species == .sprout
+            ? "새 새싹은 물을 5일 받으면 꽃봉오리가 맺혀요. 하루 걸러도, 주말을 넘겨도 준 날은 이어서 세요. 집중으로 햇빛 4개(100분)를 모으면 하루치를 더 채워요 (하루 한 번). 평일에 꼬박꼬박 주면 한 주에 도감 하나, 주말까지 주면 더 빨리 모여요. 무슨 꽃이 필지는 진화해 봐야 알아요 (도감에 있는 꽃은 안 나와요)."
+            : "대를 이은 만큼 더 빨리 자라요: 새 잎은 \(next.leafEvery(winter: false))일마다, 꽃은 연속 \(next.bloomAt)일, 열매는 연속 \(next.fruitAt)일부터. (지금 \(g.leafEvery(winter: false))일 · \(g.bloomAt)일 · \(g.fruitAt)일)"
+        alert.informativeText = "지금 \(g.title)\(Korean.hasBatchim(g.title) ? "은" : "는") 씨앗에게 자리를 내주고, \(next.generation)대째가 같은 화분에서 새로 자라요. 잎·꽃·연속 기록은 처음부터 시작해요.\n\n\(growText)\n씨앗은 아직 안 키워 본 식물을 여는 데도 쓸 수 있어요."
         alert.addButton(withTitle: "심기")
         alert.addButton(withTitle: "취소")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         pet.sowSeed()
-    }
-
-    /// 꾸미기: 이 화분의 모습(이름표·화분 디자인·모습 고정) → 소품 → 전체 모습(계절 꾸밈·투명도)
-    func rebuildDecorMenu() {
-        decorMenu.removeAllItems()
-        let look = pet.look
-        let g = pet.growth
-        decorMenu.addItem(withTitle: "✏️ 이름표 이름 · \(g.tagName)…", action: #selector(setTagName), keyEquivalent: "").target = self
-        let designMenu = NSMenu()
-        for d in PotDesign.allCases {
-            let item = designMenu.addItem(withTitle: d.name, action: #selector(choosePot(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = d.rawValue
-            item.state = g.pot == d ? .on : .off
-        }
-        decorMenu.addItem(withTitle: "🏺 화분 디자인 · \(g.pot.name)", action: nil, keyEquivalent: "").submenu = designMenu
-        let lockMenu = NSMenu()
-        let follow = lockMenu.addItem(withTitle: "🕰 시간 따라 (기본)", action: #selector(lockSeason(_:)), keyEquivalent: "")
-        follow.target = self
-        follow.state = g.pinnedSeason == nil ? .on : .off
-        lockMenu.addItem(.separator())
-        for season in Season.allCases {
-            let item = lockMenu.addItem(withTitle: season.label, action: #selector(lockSeason(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = season.rawValue
-            item.state = g.pinnedSeason == season ? .on : .off
-        }
-        decorMenu.addItem(withTitle: "🗓 모습 고정 · \(g.pinnedSeason?.label ?? "시간 따라")", action: nil, keyEquivalent: "").submenu = lockMenu
-        decorMenu.addItem(.separator())
-        for p in Prop.allCases {
-            if look.isUnlocked(p) {
-                let item = decorMenu.addItem(withTitle: p.title, action: #selector(toggleProp(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = p.rawValue
-                item.state = look.has(p) ? .on : .off
-            } else {
-                let item = decorMenu.addItem(withTitle: "🔒 \(p.title) · 연속 \(p.unlockStreak ?? 0)일 물 주면", action: nil, keyEquivalent: "")
-                item.isEnabled = false
-            }
-        }
-        decorMenu.addItem(.separator())
-        let decorItem = decorMenu.addItem(withTitle: "✨ 계절·시간·날씨·기념일 모습", action: #selector(toggleDecor), keyEquivalent: "")
-        decorItem.target = self
-        decorItem.state = look.decorOn ? .on : .off
-        let opacityMenu = NSMenu()
-        for v in Look.opacitySteps {
-            let item = opacityMenu.addItem(withTitle: v >= 1 ? "100% (또렷하게)" : "\(Int((v * 100).rounded()))%",
-                                           action: #selector(setOpacity(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = v
-            item.state = abs(look.opacity - v) < 0.01 ? .on : .off
-        }
-        decorMenu.addItem(withTitle: "👻 투명도 · \(Int((look.opacity * 100).rounded()))%", action: nil, keyEquivalent: "").submenu = opacityMenu
-        let sizeMenu = NSMenu()
-        for step in Look.sizeSteps {
-            let item = sizeMenu.addItem(withTitle: step.label, action: #selector(setSize(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = step.value
-            item.state = abs(look.size - step.value) < 0.01 ? .on : .off
-        }
-        decorMenu.addItem(withTitle: "📏 크기 · \(Look.sizeLabel(look.size))", action: nil, keyEquivalent: "").submenu = sizeMenu
-    }
-
-    /// 알림·일과: 몸 챙기기 알림 → 시각 알림 → 일하는 리듬(퇴근·주말·휴가)
-    func rebuildRoutineMenu() {
-        routineMenu.removeAllItems()
-        let look = pet.look
-        let stretch = routineMenu.addItem(withTitle: "🧘 스트레칭 알림 (1시간 계속 쓰면)", action: #selector(toggleStretch), keyEquivalent: "")
-        stretch.target = self
-        stretch.state = pet.stretchOn ? .on : .off
-        let water = routineMenu.addItem(withTitle: "🚰 물 마시기 알림 (잎새가 목마를 때)", action: #selector(toggleWater), keyEquivalent: "")
-        water.target = self
-        water.state = pet.waterOn ? .on : .off
-        let chimeMenu = NSMenu()
-        let off = chimeMenu.addItem(withTitle: "끄기", action: #selector(setChime(_:)), keyEquivalent: "")
-        off.target = self; off.tag = 0; off.state = pet.chimeOn ? .off : .on
-        chimeMenu.addItem(.separator())
-        for every in Pet.chimeChoices {
-            let item = chimeMenu.addItem(withTitle: "\(Pet.chimeLabel(every))마다", action: #selector(setChime(_:)), keyEquivalent: "")
-            item.target = self; item.tag = every
-            item.state = pet.chimeOn && Pet.chimeStep(pet.look.chimeEvery) == every ? .on : .off
-        }
-        routineMenu.addItem(withTitle: pet.chimeOn ? "🕐 시각 알림 · \(Pet.chimeLabel(Pet.chimeStep(look.chimeEvery)))마다" : "🕐 시각 알림 · 끔",
-                            action: nil, keyEquivalent: "").submenu = chimeMenu
-        routineMenu.addItem(.separator())
-        let cals = meetings.eventCalendars()
-        let onCount = cals.filter { !look.calendarsOff.contains($0.calendarIdentifier) }.count
-        let leadMenu = NSMenu()
-        for m in Look.meetingLeadChoices {
-            let item = leadMenu.addItem(withTitle: "\(m)분 전", action: #selector(setMeetingLead(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = m
-            item.state = look.meetingLead == m ? .on : .off
-        }
-        routineMenu.addItem(withTitle: "⏱ 회의 알림 시점 · \(look.meetingLead)분 전", action: nil, keyEquivalent: "").submenu = leadMenu
-        routineMenu.addItem(withTitle: meetings.authorized ? "📅 회의 알림 캘린더 · \(onCount)/\(cals.count)개" : "📅 회의 알림 캘린더",
-                            action: nil, keyEquivalent: "").submenu = calendarSubmenu()
-        routineMenu.addItem(.separator())
-        routineMenu.addItem(withTitle: "🎒 퇴근 시간 · \(AppDelegate.clockLabel(look.offWork))…",
-                            action: #selector(setOffWork), keyEquivalent: "").target = self
-        let weekendItem = routineMenu.addItem(withTitle: "☕ 주말은 쉬는 날", action: #selector(toggleWeekendOff), keyEquivalent: "")
-        weekendItem.target = self
-        weekendItem.state = look.weekendOff ? .on : .off
-        routineMenu.addItem(withTitle: vacationLabel(look).map { "🏖 휴가 · \($0)…" } ?? "🏖 휴가 기간 정하기…",
-                            action: #selector(setVacation), keyEquivalent: "").target = self
-    }
-
-    /// 설정: 움직임 → 자동으로 하는 일 → 정보(날씨 지역·생일) → leaf 명령
-    func rebuildSettingsMenu() {
-        settingsMenu.removeAllItems()
-        let look = pet.look
-        let followItem = settingsMenu.addItem(withTitle: "👀 마우스 따라보기 (표정만)", action: #selector(toggleFollow), keyEquivalent: "")
-        followItem.target = self
-        followItem.state = pet.followMouse ? .on : .off
-        let dodgeItem = settingsMenu.addItem(withTitle: "🫥 마우스 오면 비켜주기 (⌥ 누르면 만지기)", action: #selector(toggleDodge), keyEquivalent: "")
-        dodgeItem.target = self
-        dodgeItem.state = look.dodgeOn ? .on : .off
-        let anticItem = settingsMenu.addItem(withTitle: "🎈 가끔 혼자 놀기", action: #selector(toggleAntics), keyEquivalent: "")
-        anticItem.target = self
-        anticItem.state = look.anticsOn ? .on : .off
-        let autoItem = settingsMenu.addItem(withTitle: "📺 화면 공유·전체화면이면 숨기", action: #selector(toggleAutoHide), keyEquivalent: "")
-        autoItem.target = self
-        autoItem.state = look.autoHideOn ? .on : .off
-        let slackTitle = look.slackOn && !SlackBadge.trusted ? "💬 슬랙 새 메시지 보기 (권한 필요…)" : "💬 슬랙 새 메시지 보기"
-        let slackItem = settingsMenu.addItem(withTitle: slackTitle, action: #selector(toggleSlack), keyEquivalent: "")
-        slackItem.target = self
-        slackItem.state = look.slackOn && SlackBadge.trusted ? .on : .off
-        let loginItem = settingsMenu.addItem(withTitle: "🚀 로그인할 때 켜기", action: LoginLaunch.available ? #selector(toggleLoginLaunch) : nil, keyEquivalent: "")
-        loginItem.target = self
-        loginItem.state = LoginLaunch.isOn ? .on : .off
-        settingsMenu.addItem(.separator())
-        let homeMenu = NSMenu()
-        for h in Look.Home.allCases {
-            let item = homeMenu.addItem(withTitle: h.label, action: #selector(setHome(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = h.rawValue
-            item.state = look.home == h ? .on : .off
-        }
-        settingsMenu.addItem(withTitle: "📍 사는 곳 · \(look.home == .floor ? "바닥" : "위 선반")", action: nil, keyEquivalent: "").submenu = homeMenu
-        let screens = NSScreen.screens
-        if screens.count > 1 {
-            let screenMenu = NSMenu()
-            let here = pet.screenNow
-            for (i, s) in screens.enumerated() {
-                let item = screenMenu.addItem(withTitle: s.localizedName.isEmpty ? "모니터 \(i + 1)" : s.localizedName,
-                                              action: #selector(moveToScreen(_:)), keyEquivalent: "")
-                item.target = self
-                item.tag = i
-                item.state = s == here ? .on : .off
-            }
-            settingsMenu.addItem(withTitle: "🖥 지낼 모니터", action: nil, keyEquivalent: "").submenu = screenMenu
-        }
-        settingsMenu.addItem(.separator())
-        let cityMenu = NSMenu()
-        for (i, p) in WeatherService.presets.enumerated() {
-            let item = cityMenu.addItem(withTitle: p.name, action: #selector(pickCity(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = i
-            item.state = look.city == p.name ? .on : .off
-        }
-        cityMenu.addItem(.separator())
-        let custom = look.city.flatMap { c in WeatherService.presets.contains { $0.name == c } ? nil : c }
-        let customItem = cityMenu.addItem(withTitle: custom.map { "직접 찾기 · \($0)…" } ?? "목록에 없으면 직접 찾기…",
-                                          action: #selector(setCity), keyEquivalent: "")
-        customItem.target = self
-        customItem.state = custom != nil ? .on : .off
-        let offItem = cityMenu.addItem(withTitle: "날씨 반영 끄기", action: #selector(clearCity), keyEquivalent: "")
-        offItem.target = self
-        offItem.state = look.city == nil ? .on : .off
-        settingsMenu.addItem(withTitle: "🌦 날씨 지역 · \(look.city ?? "끔")", action: nil, keyEquivalent: "").submenu = cityMenu
-        settingsMenu.addItem(withTitle: look.birthday.flatMap(birthdayLabel).map { "🎂 생일 · \($0)…" } ?? "🎂 생일 정하기…",
-                             action: #selector(setBirthday), keyEquivalent: "").target = self
-        settingsMenu.addItem(.separator())
-        settingsMenu.addItem(withTitle: "⌨️ 터미널에서 부르기 (leaf 명령)…", action: #selector(showLeafHelp), keyEquivalent: "").target = self
     }
 
     /// "12월 24일 ~ 12월 31일" (하루면 "12월 24일")
@@ -5270,8 +7329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return parts.count == 2 ? "\(parts[0])월 \(parts[1])일" : nil
     }
 
-    @objc func toggleProp(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let p = Prop(rawValue: raw) else { return }
+    func toggleProp(_ p: Prop) {
         let on = !pet.look.has(p)
         pet.look.set(p, on: on)
         pet.look.save()
@@ -5282,40 +7340,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.look.save()
         pet.say(pet.look.decorOn ? "계절·날씨에 맞춰 꾸밀게요" : "꾸밈 없이 있을게요")
     }
+    /// 날씨·배경 그림만 끄고 켜기 (계절·기념일 꾸밈과 날씨 알림은 그대로)
+    @objc func toggleSky() {
+        pet.look.skyOn.toggle()
+        pet.look.save()
+        if !pet.look.skyOn { pet.particles.removeAll { Particle.weather.contains($0.text) } }
+        pet.say(pet.look.skyOn ? "비·눈·하늘도 같이 그릴게요" : "날씨·배경은 그리지 않을게요\n(날씨 알림은 계속 해요)")
+    }
     /// 잎새 창 전체(식물·화분·말풍선)를 반투명하게
-    @objc func setOpacity(_ sender: NSMenuItem) {
-        guard let v = sender.representedObject as? Double else { return }
+    func setOpacity(_ v: Double) {
         pet.look.opacity = Look.clampOpacity(v)
         pet.look.save()
         pet.window.alphaValue = CGFloat(pet.look.opacity)
     }
 
-    @objc func setSize(_ sender: NSMenuItem) {
-        guard let v = sender.representedObject as? Double else { return }
+    func setSize(_ v: Double) {
         pet.setSize(v)
         pet.look.save()
-        rebuildDecorMenu()
     }
     @objc func toggleDodge() {
         pet.look.dodgeOn.toggle()
         pet.look.save()
         pet.say(pet.look.dodgeOn ? "마우스가 오면 비켜 줄게요\n(⌥ 누르면 만질 수 있어요)" : "이제 안 비키고 있을게요")
-        rebuildSettingsMenu()
     }
-    @objc func setHome(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let h = Look.Home(rawValue: raw), h != pet.look.home else { return }
+    func setHome(_ h: Look.Home) {
+        guard h != pet.look.home else { return }
         pet.setHome(h)
         pet.look.save()
-        rebuildSettingsMenu()
     }
-    @objc func moveToScreen(_ sender: NSMenuItem) {
+    func moveToScreen(_ i: Int) {
         let screens = NSScreen.screens
-        guard screens.indices.contains(sender.tag) else { return }
-        pet.move(to: screens[sender.tag], frac: nil)
+        guard screens.indices.contains(i) else { return }
+        pet.move(to: screens[i], frac: nil)
         pet.rememberScreen()
         pet.look.save()
         pet.say("여기서 지낼게요!")
-        rebuildSettingsMenu()
     }
 
     @objc func toggleAntics() {
@@ -5342,18 +7401,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    @objc func pickCity(_ sender: NSMenuItem) {
-        guard WeatherService.presets.indices.contains(sender.tag) else { return }
-        applyCity(WeatherService.presets[sender.tag])
-    }
-    @objc func clearCity() {
+    func clearCity() {
         pet.look.city = nil; pet.look.lat = nil; pet.look.lon = nil
         pet.look.save()
         weather.lat = nil; weather.lon = nil
         pet.weatherNow = nil
         pet.updateScene(Date())
         pet.say("날씨 반영을 껐어요")
-        rebuildSettingsMenu()
+        settings.refresh()
     }
     func applyCity(_ p: WeatherService.Place) {
         pet.look.city = p.name
@@ -5364,7 +7419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         weather.lon = p.lon
         weather.fetch()
         pet.say("🌦 \(p.name) 날씨에 맞출게요")
-        rebuildSettingsMenu()
+        settings.refresh()
     }
     /// 목록에 없는 곳: 이름으로 찾는다 (예: 안동, 김해시)
     @objc func setCity() {
@@ -5528,18 +7583,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             pet.say("로그인 항목을 못 바꿨어요\n시스템 설정 › 일반 › 로그인 항목에서 바꿔 주세요")
         }
-        rebuildSettingsMenu()
+    }
+    @objc func toggleWork() {
+        pet.look.workOn.toggle()
+        pet.look.save()
+        pet.updateSlack(pet.look.slackOn && pet.look.workOn ? SlackBadge.read() : nil)
+        if !pet.look.workOn { pet.overtime = nil }
+        pet.say(pet.look.workOn ? "💼 출근했어요!\n스트레칭·물·회의·퇴근 챙겨 줄게요" : "🌿 출근 모드 껐어요\n회사 알림 없이 곁에 있을게요", duration: 6)
     }
     @objc func toggleAutoHide() {
         pet.look.autoHideOn.toggle()
         pet.look.save()
-        pet.say(pet.look.autoHideOn ? "화면 공유·전체화면일 땐 숨을게요" : "화면 공유 중에도 있을게요")
+        pet.say(pet.look.autoHideOn ? "화면 공유·미러링·전체화면일 땐 숨을게요" : "화면 공유 중에도 있을게요")
     }
     @objc func toggleSlack() {
         if pet.look.slackOn, !SlackBadge.trusted {
             // 켜져 있는데 권한이 없으면 권한부터
             SlackBadge.askPermission()
-            pet.say("손쉬운 사용에서 마지막잎새를\n켜 주세요", duration: 8)
+            pet.say("손쉬운 사용에서 LastLeaf를\n켜 주세요", duration: 8)
             return
         }
         pet.look.slackOn.toggle()
@@ -5570,70 +7631,150 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.stretchOn.toggle()
         pet.say(pet.stretchOn ? "1시간 넘게 쉬지 않으면 알려 줄게요" : "스트레칭 알림 껐어요")
     }
-    /// 시각 알림 간격 고르기 (tag 0 = 끄기)
-    @objc func setChime(_ sender: NSMenuItem) {
-        if sender.tag == 0 {
+    /// 시각 알림 간격 고르기 (0 = 끄기)
+    func setChime(_ every: Int) {
+        if every == 0 {
             pet.chimeOn = false
             pet.say("시각 알림 껐어요")
             return
         }
         pet.chimeOn = true
-        pet.look.chimeEvery = sender.tag
+        pet.look.chimeEvery = every
         pet.look.save()
-        pet.say("\(Pet.chimeLabel(sender.tag))마다 시각 알려 줄게요")
+        pet.say("\(Pet.chimeLabel(every))마다 시각 알려 줄게요")
     }
-    @objc func toggleWater() {
-        pet.waterOn.toggle()
-        pet.say(pet.waterOn ? "목마를 때 같이 물 마시자고 할게요" : "물 마시기 알림 껐어요")
+    /// 집중 길이 고르기 (지금 하고 있는 집중은 그대로, 다음 집중부터)
+    func setFocusMinutes(_ m: Int) {
+        pet.look.focusMinutes = Pet.focusStep(m)
+        pet.look.save()
+        pet.say("🎯 이제 \(pet.look.focusMinutes)분씩 집중해요\n25분마다 햇빛을 하나 받아요", duration: 6)
+    }
+
+    /// 물 마시기 알림 간격 고르기 (0 = 끄기)
+    func setWater(_ every: Int) {
+        guard every > 0 else {
+            pet.waterOn = false
+            pet.say("물 마시기 알림 껐어요")
+            return
+        }
+        pet.waterOn = true
+        pet.waterSince = nil
+        pet.look.waterEvery = every
+        pet.look.save()
+        pet.say("🚰 \(Pet.waterLabel(every))마다 물 마시자고 할게요")
     }
     @objc func quit() { NSApp.terminate(nil) }
-    // MARK: 캘린더 고르기
 
-    /// 알림·일과 › 캘린더: 회의 알림에 쓸 캘린더 고르기 + 구글 캘린더 연결 안내
-    func calendarSubmenu() -> NSMenu {
-        let m = NSMenu()
-        m.autoenablesItems = false
-        let cals = meetings.eventCalendars()
-        if !meetings.authorized {
-            m.addItem(withTitle: "캘린더 접근 허용하기…", action: #selector(openCalendarSettings), keyEquivalent: "").target = self
-        } else if cals.isEmpty {
-            m.addItem(withTitle: "캘린더가 없어요", action: nil, keyEquivalent: "").isEnabled = false
-        } else {
-            var lastSource: String?
-            for c in cals {
-                let src = c.source?.title ?? "기타"
-                if src != lastSource {
-                    if lastSource != nil { m.addItem(.separator()) }
-                    m.addItem(withTitle: src, action: nil, keyEquivalent: "").isEnabled = false
-                    lastSource = src
-                }
-                let item = m.addItem(withTitle: "   " + c.title, action: #selector(toggleCalendar(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = c.calendarIdentifier
-                item.state = pet.look.calendarsOff.contains(c.calendarIdentifier) ? .off : .on
+    // MARK: 설정 창
+
+    /// ⚙️ 설정…: 꾸미기·알림·일과·동작·날씨를 한 화면에서 (하위 메뉴를 몇 단씩 타고 들어가지 않게)
+    @objc func openSettings() {
+        if settingsWindow == nil {
+            let host = NSHostingController(rootView: SettingsView(model: settings))
+            host.sizingOptions = []   // 내용 높이에 창을 맞추지 않고, 창 안에서 스크롤한다
+            let w = SettingsWindow(contentViewController: host)
+            w.title = "LastLeaf 설정"
+            w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            w.isReleasedWhenClosed = false
+            w.contentMinSize = NSSize(width: 440, height: 360)
+            w.setContentSize(NSSize(width: 500, height: 680))
+            if !w.setFrameUsingName("LastLeafSettings") { w.center() }
+            w.setFrameAutosaveName("LastLeafSettings")
+            // 창을 다시 볼 때마다 잎새 쪽에서 바뀐 것(소품이 열림 등)을 반영
+            NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: w, queue: .main) { [weak self] _ in
+                self?.settings.refresh()
             }
+            settingsWindow = w
         }
-        m.addItem(.separator())
-        m.addItem(withTitle: "🔗 구글 캘린더 연결하기…", action: #selector(connectGoogleCalendar), keyEquivalent: "").target = self
-        return m
+        settings.refresh()
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
-    @objc func setMeetingLead(_ sender: NSMenuItem) {
-        pet.look.meetingLead = Look.clampLead(sender.tag)
+    /// 📖 새싹 도감: 진화해서 만난 꽃과 아직 못 만난 꽃(힌트)
+    @objc func openDex() {
+        let now: () -> (Bloom?, String?) = { [weak self] in (self?.pet.growth.bloom, self?.pet.kept?.title) }
+        let (shown, keptTitle) = now()
+        let found = Dex.load()
+        var icons: [String: NSImage] = [:]
+        for b in Bloom.allCases where found[b.rawValue] != nil { icons[b.rawValue] = pet.bloomIcon(b) }
+        let host = NSHostingController(rootView: DexView(found: found, icons: icons, shown: shown, keptTitle: keptTitle,
+                                                         pick: { [weak self] in self?.showBloom($0) }, refresh: now))
+        host.sizingOptions = []
+        if dexWindow == nil {
+            let w = SettingsWindow(contentViewController: host)
+            w.title = "새싹 도감"
+            w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            w.isReleasedWhenClosed = false
+            w.contentMinSize = NSSize(width: 420, height: 360)
+            w.setContentSize(NSSize(width: 560, height: 640))
+            if !w.setFrameUsingName("LastLeafDex") { w.center() }
+            w.setFrameAutosaveName("LastLeafDex")
+            dexWindow = w
+        } else {
+            dexWindow?.contentViewController = host   // 열 때마다 새로 만난 꽃을 반영
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        dexWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// 지우기 확인 창 (체크 상자: 키운 식물과 설정도 지우기)
+    func uninstallAlert() -> (NSAlert, NSButton) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "LastLeaf를 지울까요?"
+        alert.informativeText = "앱을 휴지통으로 옮기고, 로그인할 때 켜기와 터미널 leaf 명령도 함께 지워요.\n\n키운 식물과 설정을 남겨 두면 다시 설치했을 때 이어서 키울 수 있어요."
+        let wipeBox = NSButton(checkboxWithTitle: "키운 식물과 설정도 지우기 (되돌릴 수 없어요)", target: nil, action: nil)
+        wipeBox.state = .off
+        alert.accessoryView = wipeBox
+        let del = alert.addButton(withTitle: "지우기")
+        del.hasDestructiveAction = true
+        del.keyEquivalent = ""
+        alert.addButton(withTitle: "취소").keyEquivalent = "\r"   // 엔터는 취소
+        return (alert, wipeBox)
+    }
+
+    /// LastLeaf 지우기: 확인을 받고 자동 실행·leaf 명령·권한 기록을 치운 뒤 앱을 휴지통으로 옮기고 끝낸다
+    func uninstall() {
+        NSApp.activate(ignoringOtherApps: true)
+        let (alert, wipeBox) = uninstallAlert()
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let wipe = wipeBox.state == .on
+        uninstalling = true
+        settingsWindow?.orderOut(nil)
+        pet.window.orderOut(nil)
+        let result = Uninstaller.run()
+
+        let done = NSAlert()
+        done.messageText = result.problems.isEmpty ? "LastLeaf를 지웠어요 🍂" : "거의 다 지웠어요"
+        var lines: [String] = []
+        if result.trashed { lines.append("앱은 휴지통에 있어요. 휴지통을 비우면 완전히 없어져요.") }
+        lines += result.problems
+        lines.append(wipe ? "키운 식물과 설정도 지웠어요."
+                          : "키운 식물과 설정은 남겨 뒀어요. 나중에 지우려면 터미널에서:\ndefaults delete \(Uninstaller.domain)")
+        lines.append("시스템 설정 › 개인정보 보호 및 보안 › 손쉬운 사용 목록에 LastLeaf가 남아 있으면 선택하고 '−'로 빼 주세요.")
+        done.informativeText = lines.joined(separator: "\n\n")
+        done.addButton(withTitle: "닫기")
+        done.runModal()
+        // 알림 창이 떠 있는 동안에도 잎새가 상태를 저장할 수 있으니, 저장 상태는 맨 마지막에 지운다
+        if wipe { Uninstaller.wipeData() }
+        exit(0)
+    }
+
+    func setMeetingLead(_ m: Int) {
+        pet.look.meetingLead = Look.clampLead(m)
         pet.look.save()
         pet.say("⏱ 회의 \(pet.look.meetingLead)분 전에 알려 줄게요")
         meetings.check()
-        rebuildRoutineMenu()
     }
 
-    @objc func toggleCalendar(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
+    func toggleCalendar(_ id: String) {
         if pet.look.calendarsOff.contains(id) { pet.look.calendarsOff.remove(id) } else { pet.look.calendarsOff.insert(id) }
         pet.look.save()
         meetings.hidden = pet.look.calendarsOff
         let on = meetings.eventCalendars().filter { !pet.look.calendarsOff.contains($0.calendarIdentifier) }.count
         pet.say(on == 0 ? "회의 알림을 받을 캘린더가 없어요" : "📅 캘린더 \(on)개의 회의를 알려 줄게요")
-        rebuildRoutineMenu()
     }
 
     /// 로그인할 때 켜기: install.sh 로 깔았으면 LaunchAgent 가, DMG 로 깔았으면 로그인 항목(SMAppService, macOS 13+)이 맡는다
@@ -5677,7 +7818,7 @@ enum LoginLaunch {
 
         1. 열리는 '인터넷 계정' 설정에서 Google 을 눌러 로그인해요.
         2. 캘린더를 켜요.
-        3. 잠시 뒤 메뉴 › 알림·일과 › 캘린더에 구글 캘린더가 보여요.
+        3. 잠시 뒤 설정 창의 '회의 알림 캘린더'에 구글 캘린더가 보여요.
            알림 받을 캘린더만 체크해 두세요.
         """
         alert.addButton(withTitle: "인터넷 계정 열기")
@@ -5695,7 +7836,404 @@ enum LoginLaunch {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard !uninstalling else { return }
         pet.saveState()
+    }
+}
+
+// MARK: - 지우기
+
+/// 앱 안에서 지우기 (uninstall.sh 와 같은 일 + DMG·한 줄 설치본도). 순서: 자동 실행 → leaf 명령 → 권한 기록 → 앱
+enum Uninstaller {
+    static var domain: String { Bundle.main.bundleIdentifier ?? AppDelegate.LoginLaunch.label }
+    static var leafLink: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/leaf")
+    }
+
+    static func run() -> (trashed: Bool, problems: [String]) {
+        let fm = FileManager.default
+        var problems: [String] = []
+        // 1. 로그인할 때 켜기 (LaunchAgent·로그인 항목). 지금 떠 있는 잎새는 아래 exit 로 끝난다
+        if AppDelegate.LoginLaunch.isOn, AppDelegate.LoginLaunch.set(false) {
+            problems.append("로그인 항목을 못 뺐어요. 시스템 설정 › 일반 › 로그인 항목에서 빼 주세요.")
+        }
+        // 2. leaf 명령: 이 앱을 가리키는 링크일 때만 지운다 (앱을 옮기기 전에 확인)
+        if let me = Bundle.main.executableURL?.resolvingSymlinksInPath().path,
+           (try? fm.destinationOfSymbolicLink(atPath: leafLink.path)) != nil,
+           leafLink.resolvingSymlinksInPath().path == me {
+            try? fm.removeItem(at: leafLink)
+        }
+        // 3. 캘린더 등 권한 기록 (손쉬운 사용은 시스템 쪽 기록이라 남을 수 있다)
+        if let id = Bundle.main.bundleIdentifier {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            p.arguments = ["reset", "All", id]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            if (try? p.run()) != nil { p.waitUntilExit() }
+        }
+        // 4. 앱을 휴지통으로 (같은 폴더의 예전 이름 앱도)
+        let app = Bundle.main.bundleURL
+        var trashed = false
+        if app.pathExtension == "app" {
+            do {
+                try fm.trashItem(at: app, resultingItemURL: nil)
+                trashed = true
+            } catch {
+                problems.append("앱을 휴지통으로 못 옮겼어요. Finder에서 직접 휴지통으로 옮겨 주세요:\n\(app.path)")
+            }
+            let old = app.deletingLastPathComponent().appendingPathComponent("마지막잎새.app")
+            if fm.fileExists(atPath: old.path) { try? fm.trashItem(at: old, resultingItemURL: nil) }
+        } else {
+            problems.append("앱(.app)으로 실행한 게 아니라 실행 파일은 그대로 뒀어요:\n\(app.path)")
+        }
+        return (trashed, problems)
+    }
+
+    /// 키운 식물·설정(UserDefaults) 지우기
+    static func wipeData() {
+        UserDefaults.standard.removePersistentDomain(forName: domain)
+        UserDefaults.standard.synchronize()
+    }
+}
+
+// MARK: - 도감 창
+
+struct DexView: View {
+    let found: [String: String]   // Bloom.rawValue → 처음 만난 날
+    var icons: [String: NSImage] = [:]   // 만난 꽃의 그림 (Bloom.rawValue)
+    @State var shown: Bloom?      // 지금 화분에 있는 꽃
+    @State var keptTitle: String? // 쉬고 있는 원래 식물 (꺼낸 꽃이 있을 때)
+    var pick: (Bloom?) -> Void = { _ in }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("새싹 도감 · \(Dex.countLine(found))").font(.title2.bold())
+                    Text("새싹이 다 자라 꽃봉오리가 맺히면 🪴 내 화분 › ✨ 진화하기로 무슨 꽃이 필지 정해요. 도감에 있는 꽃은 다시 나오지 않고, 진화하는 때에 맞는 꽃은 더 잘 나와요. 🔒 히든 꽃은 뽑기로는 나오지 않아요. 수수께끼의 때에 진화하면 반드시 펴요.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Text("모은 꽃은 🪴 화분에 꺼내 키울 수 있어요. 키우던 식물은 쉬면서 기다리고, 언제든 돌아갈 수 있어요.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    if let k = keptTitle {
+                        HStack {
+                            Text("🪴 지금 화분: \(shown.map { "\($0.emoji) \($0.title)" } ?? "") · 🌱 \(k) 쉬는 중").font(.callout.bold())
+                            Button("돌아가기") { choose(nil) }.controlSize(.small)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                ForEach(Bloom.Rarity.allCases, id: \.rawValue) { rarity in
+                    let blooms = Bloom.allCases.filter { $0.rarity == rarity }
+                    Text("\(rarity == .hidden ? "🔒 " : "")\(rarity.label) · \(blooms.filter { found[$0.rawValue] != nil }.count)/\(blooms.count)")
+                        .font(.headline).padding(.top, 4)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+                        ForEach(blooms, id: \.self) { b in cell(b) }
+                    }
+                }
+            }
+            .padding(20)
+        }
+        .frame(minWidth: 420)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    func cell(_ b: Bloom) -> some View {
+        let day = found[b.rawValue]
+        return VStack(spacing: 6) {
+            if day != nil, let img = icons[b.rawValue] {
+                Image(nsImage: img).resizable().interpolation(.high).frame(width: 80, height: 80)
+            } else {
+                Text(b.rarity == .hidden ? "🔒" : "❔").font(.system(size: 34)).opacity(0.45).frame(height: 80)
+            }
+            Text(day != nil ? b.title : "???").font(.body.bold())
+            Text(day != nil ? b.intro : b.hint)
+                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            if let day { Text(DexView.dayLabel(day)).font(.caption2).foregroundStyle(.tertiary) }
+            if day != nil {
+                if shown == b {
+                    Text("🪴 화분에 있어요").font(.caption.bold()).foregroundStyle(Color.accentColor)
+                } else {
+                    Button("🪴 화분에 꺼내기") { choose(b) }.controlSize(.small)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 130)
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(day != nil ? 0.06 : 0.03)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.accentColor, lineWidth: shown == b ? 2 : 0))
+    }
+
+    /// 버튼을 누른 뒤 지금 화분 상태를 다시 읽는다 (state 가 바뀌어도 창은 그대로)
+    var refresh: () -> (Bloom?, String?) = { (nil, nil) }
+
+    func choose(_ b: Bloom?) {
+        pick(b)
+        (shown, keptTitle) = refresh()
+    }
+
+    /// "2026-12-09" → "12월 9일에 만남"
+    static func dayLabel(_ day: String) -> String {
+        let p = day.split(separator: "-").compactMap { Int($0) }
+        return p.count == 3 ? "\(p[1])월 \(p[2])일에 만남" : day
+    }
+}
+
+// MARK: - 설정 창
+
+/// 메뉴바 앱이라 메인 메뉴가 없으니 ⌘W 는 창이 직접 받는다
+final class SettingsWindow: NSWindow {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           event.charactersIgnoringModifiers == "w" {
+            performClose(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+/// 설정 값은 잎새(pet)에 그대로 두고, 창은 읽기만 한다. 바꿀 땐 AppDelegate 의 동작(저장·말풍선 포함)을 부른 뒤 다시 그린다
+final class SettingsModel: ObservableObject {
+    unowned let app: AppDelegate
+    init(app: AppDelegate) { self.app = app }
+
+    func refresh() { objectWillChange.send() }
+
+    /// get 으로 읽고, 값이 바뀌었을 때만 set 을 부른다 (켜고 끄기 동작을 두 번 부르지 않게)
+    func bind<T: Equatable>(_ get: @escaping () -> T, _ set: @escaping (T) -> Void) -> Binding<T> {
+        Binding(get: get, set: { [weak self] v in
+            guard v != get() else { return }
+            set(v)
+            self?.refresh()
+        })
+    }
+
+    /// 입력 창(NSAlert)을 띄우는 동작은 버튼 처리가 끝난 뒤에 연다
+    func run(_ action: @escaping () -> Void) -> () -> Void {
+        { [weak self] in DispatchQueue.main.async { action(); self?.refresh() } }
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var model: SettingsModel
+    var app: AppDelegate { model.app }
+    var pet: Pet { model.app.pet }
+
+    var body: some View {
+        Form {
+            decorSection
+            propSection
+            workSection
+            if pet.look.workOn {
+                alertSection
+                calendarSection
+            }
+            routineSection
+            behaviorSection
+            placeSection
+            etcSection
+        }
+        .formStyle(.grouped)
+        .frame(minWidth: 440)
+    }
+
+    /// 이름 옆의 지금 값 + 바꾸기 버튼 (입력 창으로 받는 설정)
+    func valueRow(_ title: String, _ value: String, button: String = "바꾸기…", _ action: @escaping () -> Void) -> some View {
+        LabeledContent(title) {
+            HStack(spacing: 8) {
+                Text(value).foregroundStyle(.secondary)
+                Button(button, action: model.run(action))
+            }
+        }
+    }
+
+    @ViewBuilder var decorSection: some View {
+        Section("🎀 꾸미기") {
+            valueRow("✏️ 이름표 이름", pet.growth.tagName, app.setTagName)
+            Picker("🏺 화분 디자인", selection: model.bind({ pet.growth.pot }, app.choosePot)) {
+                ForEach(PotDesign.allCases, id: \.self) { Text($0.name).tag($0) }
+            }
+            Picker("🗓 모습 고정", selection: model.bind({ pet.growth.pinnedSeason }, app.lockSeason)) {
+                Text("🕰 시간 따라 (기본)").tag(Season?.none)
+                ForEach(Season.allCases, id: \.self) { Text($0.label).tag(Season?.some($0)) }
+            }
+            Picker("📏 크기", selection: model.bind({ SettingsView.nearest(pet.look.size, in: Look.sizeSteps.map(\.value)) }, app.setSize)) {
+                ForEach(Look.sizeSteps, id: \.value) { Text($0.label).tag($0.value) }
+            }
+            .pickerStyle(.segmented)
+            Picker("👻 투명도", selection: model.bind({ SettingsView.nearest(pet.look.opacity, in: Look.opacitySteps) }, app.setOpacity)) {
+                ForEach(Look.opacitySteps, id: \.self) { v in
+                    Text(v >= 1 ? "100% (또렷하게)" : "\(Int((v * 100).rounded()))%").tag(v)
+                }
+            }
+            Toggle("✨ 계절·시간·날씨·기념일 모습", isOn: model.bind({ pet.look.decorOn }, { _ in app.toggleDecor() }))
+            Toggle("🌦 날씨·배경 그림 (비·눈·별·노을·구름)", isOn: model.bind({ pet.look.decorOn && pet.look.skyOn }, { _ in app.toggleSky() }))
+                .disabled(!pet.look.decorOn)
+        }
+    }
+
+    @ViewBuilder var propSection: some View {
+        Section {
+            ForEach(Prop.allCases, id: \.self) { p in
+                if pet.look.isUnlocked(p) {
+                    Toggle(p.title, isOn: model.bind({ pet.look.has(p) }, { _ in app.toggleProp(p) }))
+                } else {
+                    LabeledContent(p.title) {
+                        Text("🔒 연속 \(p.unlockStreak ?? 0)일 물 주면 열려요").foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } header: {
+            Text("🎩 소품")
+        } footer: {
+            Text("모자와 왕관은 하나만 쓸 수 있어요.").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder var workSection: some View {
+        Section {
+            Toggle("💼 출근 모드", isOn: model.bind({ pet.look.workOn }, { _ in app.toggleWork() }))
+        } footer: {
+            Text(pet.look.workOn
+                 ? "회사에서 쓰는 기능 모음이에요. 스트레칭·물·시각·회의 알림, 퇴근·야근 인사, 오늘 일정, 슬랙 표시를 한 번에 켜고 꺼요."
+                 : "회사 기능을 모두 쉬고 있어요. 식물 키우기와 집중은 그대로예요.").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder var alertSection: some View {
+        Section("⏰ 알림") {
+            Toggle("🧘 스트레칭 알림 (1시간 계속 쓰면)", isOn: model.bind({ pet.stretchOn }, { _ in app.toggleStretch() }))
+            Picker("🚰 물 마시기 알림", selection: model.bind({ pet.waterOn ? Pet.waterStep(pet.look.waterEvery) : 0 }, app.setWater)) {
+                Text("끄기").tag(0)
+                ForEach(Pet.waterChoices, id: \.self) { Text("\(Pet.waterLabel($0))마다").tag($0) }
+            }
+            Picker("🕐 시각 알림", selection: model.bind({ pet.chimeOn ? Pet.chimeStep(pet.look.chimeEvery) : 0 }, app.setChime)) {
+                Text("끄기").tag(0)
+                ForEach(Pet.chimeChoices, id: \.self) { Text("\(Pet.chimeLabel($0))마다").tag($0) }
+            }
+            Picker("⏱ 회의 알림 시점", selection: model.bind({ pet.look.meetingLead }, app.setMeetingLead)) {
+                ForEach(Look.meetingLeadChoices, id: \.self) { Text("\($0)분 전").tag($0) }
+            }
+        }
+    }
+
+    @ViewBuilder var calendarSection: some View {
+        Section {
+            if !app.meetings.authorized {
+                Button("캘린더 접근 허용하기…", action: app.openCalendarSettings)
+            } else {
+                let cals = app.meetings.eventCalendars()
+                if cals.isEmpty {
+                    Text("캘린더가 없어요").foregroundStyle(.secondary)
+                }
+                ForEach(cals, id: \.calendarIdentifier) { c in
+                    let id = c.calendarIdentifier
+                    Toggle(isOn: model.bind({ !pet.look.calendarsOff.contains(id) }, { _ in app.toggleCalendar(id) })) {
+                        HStack(spacing: 8) {
+                            Circle().fill(Color(cgColor: c.cgColor)).frame(width: 9, height: 9)
+                            Text(c.title)
+                            Text(c.source?.title ?? "").foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            Button("🔗 구글 캘린더 연결하기…", action: model.run(app.connectGoogleCalendar))
+        } header: {
+            Text("📅 회의 알림 캘린더")
+        }
+    }
+
+    @ViewBuilder var routineSection: some View {
+        Section {
+            Picker("🎯 집중 길이", selection: model.bind({ Pet.focusStep(pet.look.focusMinutes) }, app.setFocusMinutes)) {
+                ForEach(Pet.focusChoices, id: \.self) { Text("\($0)분").tag($0) }
+            }
+            .pickerStyle(.segmented)
+            if pet.look.workOn {
+                valueRow("🎒 퇴근 시간", AppDelegate.clockLabel(pet.look.offWork), app.setOffWork)
+            }
+            Toggle("☕ 주말은 쉬는 날", isOn: model.bind({ pet.look.weekendOff }, { _ in app.toggleWeekendOff() }))
+            let vacation = app.vacationLabel(pet.look)
+            valueRow("🏖 휴가", vacation ?? "없음", button: vacation == nil ? "정하기…" : "바꾸기…", app.setVacation)
+        } header: {
+            Text("🗓 일과")
+        } footer: {
+            Text("집중은 25분마다 햇빛을 하나 받아요. 쉬는 날·휴가엔 목마르지 않고 연속 물 주기도 끊기지 않아요.").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder var behaviorSection: some View {
+        Section("🌿 움직임") {
+            Toggle("👀 마우스 따라보기 (표정만)", isOn: model.bind({ pet.followMouse }, { _ in app.toggleFollow() }))
+            Toggle("🫥 마우스 오면 비켜주기 (⌥ 누르면 만지기)", isOn: model.bind({ pet.look.dodgeOn }, { _ in app.toggleDodge() }))
+            Toggle("🎈 가끔 혼자 놀기", isOn: model.bind({ pet.look.anticsOn }, { _ in app.toggleAntics() }))
+            Toggle("📺 화면 공유·미러링·전체화면이면 숨기", isOn: model.bind({ pet.look.autoHideOn }, { _ in app.toggleAutoHide() }))
+            if pet.look.workOn {
+                Toggle("💬 슬랙 새 메시지 보기", isOn: model.bind({ pet.look.slackOn && SlackBadge.trusted }, { _ in app.toggleSlack() }))
+                if pet.look.slackOn && !SlackBadge.trusted {
+                    LabeledContent("손쉬운 사용 권한이 필요해요") {
+                        Button("권한 주기…", action: app.toggleSlack)
+                    }
+                    .foregroundStyle(.secondary)
+                }
+            }
+            Toggle("🚀 로그인할 때 켜기", isOn: model.bind({ AppDelegate.LoginLaunch.isOn }, { _ in app.toggleLoginLaunch() }))
+                .disabled(!AppDelegate.LoginLaunch.available)
+            Picker("📍 사는 곳", selection: model.bind({ pet.look.home }, app.setHome)) {
+                ForEach(Look.Home.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            let screens = NSScreen.screens
+            if screens.count > 1 {
+                Picker("🖥 지낼 모니터", selection: model.bind({ screens.firstIndex { $0 == pet.screenNow } ?? 0 }, app.moveToScreen)) {
+                    ForEach(screens.indices, id: \.self) { i in
+                        Text(screens[i].localizedName.isEmpty ? "모니터 \(i + 1)" : screens[i].localizedName).tag(i)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder var placeSection: some View {
+        Section {
+            let presets = WeatherService.presets
+            let custom = pet.look.city.flatMap { c in presets.contains { $0.name == c } ? nil : c }
+            Picker("🌦 날씨 지역", selection: model.bind({ pet.look.city ?? "" }, { name in
+                if name.isEmpty { app.clearCity() }
+                else if let p = presets.first(where: { $0.name == name }) { app.applyCity(p) }
+            })) {
+                Text("날씨 반영 끄기").tag("")
+                ForEach(presets.map(\.name), id: \.self) { Text($0).tag($0) }
+                if let custom { Text(custom).tag(custom) }
+            }
+            LabeledContent("목록에 없는 곳") {
+                Button("직접 찾기…", action: model.run(app.setCity))
+            }
+            valueRow("🎂 생일", pet.look.birthday.flatMap(app.birthdayLabel) ?? "없음",
+                     button: pet.look.birthday == nil ? "정하기…" : "바꾸기…", app.setBirthday)
+        } header: {
+            Text("📍 날씨·기념일")
+        } footer: {
+            Text("날씨는 open-meteo.com 에서 도시 단위로 받아 와요.").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder var etcSection: some View {
+        Section("기타") {
+            LabeledContent("⌨️ 터미널에서 부르기") {
+                Button("leaf 명령 보기…", action: model.run(app.showLeafHelp))
+            }
+            LabeledContent("버전", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "개발판")
+            LabeledContent("🗑 LastLeaf 지우기") {
+                Button("지우기…", role: .destructive, action: model.run(app.uninstall))
+            }
+        }
+    }
+
+    /// 저장된 값과 가장 가까운 단계 (예전 값이 단계 사이에 있어도 하나가 골라져 보이게)
+    static func nearest(_ v: Double, in steps: [Double]) -> Double {
+        steps.min { abs($0 - v) < abs($1 - v) } ?? v
     }
 }
 
