@@ -1627,8 +1627,17 @@ final class Pet: NSObject {
     static func chimeLabel(_ every: Int) -> String { every == 60 ? "1시간" : "\(every)분" }
 
     /// 24시간제: 14시 30분 → "14시 30분", 0시 → "0시"
+    /// 말로 읽는 시각: "오후 3시", "오전 9시 30분", "낮 12시", "밤 12시"
     static func koreanTime(hour: Int, minute: Int) -> String {
-        minute == 0 ? "\(hour)시" : "\(hour)시 \(minute)분"
+        let h = hour % 24
+        let part = h == 0 ? "밤" : h == 12 ? "낮" : h < 12 ? "오전" : "오후"
+        let h12 = h % 12 == 0 ? 12 : h % 12
+        return minute == 0 ? "\(part) \(h12)시" : "\(part) \(h12)시 \(minute)분"
+    }
+    /// 시각 알림 문장: "오후 3시예요", "오후 2시 30분이에요" (받침에 맞춰)
+    static func chimeText(hour: Int, minute: Int) -> String {
+        let t = koreanTime(hour: hour, minute: minute)
+        return "🕐 " + t + (Korean.hasBatchim(t) ? "이에요" : "예요")
     }
 
     func routine() {
@@ -1693,7 +1702,7 @@ final class Pet: NSObject {
             lastChime = slot
             let night = hour >= Config.nightStart || hour < Config.nightEnd
             if chimeOn, canChat, !night, !restDay, state != .sleeping {
-                say("🕐 \(Pet.koreanTime(hour: hour, minute: minute))이에요", duration: 5)
+                say(Pet.chimeText(hour: hour, minute: minute), duration: 5)
             }
         }
 
