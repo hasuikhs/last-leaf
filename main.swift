@@ -1,6 +1,7 @@
 // 마지막잎새 — 황토색 토분에 잎 세 장, 화면 아래에 사는 데스크톱 펫
 // 시키지 않으면 가만히 있고, 회의·집중·휴식 때만 알려 준다. 물을 잘 주면 자라고, 오래 두면 시든다.
 import AppKit
+import QuartzCore
 import EventKit
 import Carbon.HIToolbox
 import IOKit.ps
@@ -1162,6 +1163,60 @@ struct Particle {
 
 // MARK: - 뷰
 
+/// 같은 글자를 매 프레임 다시 재지 않는다. 글자 크기 재기(조판)가 그리기 시간의 절반 넘게 들었다
+final class TextCache {
+    private var fonts: [CGFloat: NSFont] = [:]
+    private var sizes: [String: CGSize] = [:]
+    private var strings: [String: (NSAttributedString, CGSize)] = [:]
+
+    func bold(_ size: CGFloat) -> NSFont {
+        if let f = fonts[size] { return f }
+        if fonts.count > 128 { fonts.removeAll() }
+        let f = NSFont.boldSystemFont(ofSize: size)
+        fonts[size] = f
+        return f
+    }
+
+    /// 굵은 시스템 글꼴로 쓴 글자의 크기 (색은 크기에 영향이 없다)
+    func measure(_ s: String, bold size: CGFloat) -> CGSize {
+        let key = "\(size)|\(s)"
+        if let sz = sizes[key] { return sz }
+        if sizes.count > 256 { sizes.removeAll() }
+        let sz = NSAttributedString(string: s, attributes: [.font: bold(size)]).size()
+        sizes[key] = sz
+        return sz
+    }
+
+    /// 조판을 끝낸 한 줄. 색은 그릴 때 컨텍스트의 채우기 색을 쓴다 (파티클마다 투명도가 달라도 같은 줄을 쓴다)
+    struct Line { let line: CTLine; let size: CGSize; let descent: CGFloat }
+    private var lines: [String: Line] = [:]
+    private let layout = NSLayoutManager()
+
+    func line(_ s: String, bold size: CGFloat) -> Line {
+        let key = "\(size)|\(s)"
+        if let hit = lines[key] { return hit }
+        if lines.count > 256 { lines.removeAll() }
+        let str = NSAttributedString(string: s, attributes: [
+            .font: bold(size), NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true])
+        let ln = CTLineCreateWithAttributedString(str)
+        // NSString 그리기와 같은 자리에 기준선을 둔다 (줄 높이와 기준선 높이를 반올림해서 쓴다)
+        let sz = measure(s, bold: size)
+        let hit = Line(line: ln, size: sz, descent: sz.height - layout.defaultBaselineOffset(for: bold(size)))
+        lines[key] = hit
+        return hit
+    }
+
+    /// 꾸밈까지 정해진 글자: 한 번 만들고 크기와 함께 둔다
+    func laid(_ key: String, make: () -> NSAttributedString) -> (NSAttributedString, CGSize) {
+        if let hit = strings[key] { return hit }
+        if strings.count > 64 { strings.removeAll() }
+        let str = make()
+        let hit = (str, str.size())
+        strings[key] = hit
+        return hit
+    }
+}
+
 final class PetView: NSView {
     weak var pet: Pet?
     override func draw(_ dirtyRect: NSRect) { pet?.draw() }
@@ -1180,6 +1235,7 @@ final class PetView: NSView {
 final class Pet: NSObject {
     let window: NSWindow
     let view: PetView
+    let texts = TextCache()
     var menu: NSMenu?
 
     var origin: CGPoint = .zero
@@ -1334,8 +1390,47 @@ final class Pet: NSObject {
             self?.screensChanged()
         }
 
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.tick(1.0 / 60.0) }
-        RunLoop.main.add(timer, forMode: .common)
+        startFrames(Pet.fastFrame)
+    }
+
+    // MARK: 프레임 속도: 보이는 동안은 초당 60번, 가려지면 쉰다
+
+    static let fastFrame: CGFloat = 1.0 / 60   // 보이는 동안은 늘 부드럽게
+    static let sleepFrame: CGFloat = 1.0 / 30  // 자는 중 (숨만 천천히 쉰다)
+    static let offFrame: CGFloat = 0.5         // 숨겼거나 다른 창에 완전히 가려짐: 시간만 흐르게
+
+    var frameTimer: Timer?
+    var frameEvery: CGFloat = 0
+    var lastFrameAt = CACurrentMediaTime()
+
+    func startFrames(_ every: CGFloat) {
+        frameTimer?.invalidate()
+        frameEvery = every
+        let t = Timer(timeInterval: TimeInterval(every), repeats: true) { [weak self] _ in self?.frame() }
+        t.tolerance = TimeInterval(every) * 0.1
+        RunLoop.main.add(t, forMode: .common)
+        frameTimer = t
+    }
+
+    /// 움직임이 생기면 다음 프레임을 기다리지 않고 곧바로 빠르게
+    func wakeFrames() {
+        guard frameTimer != nil, frameEvery > Pet.fastFrame else { return }
+        startFrames(Pet.fastFrame)
+    }
+
+    func frame() {
+        let now = CACurrentMediaTime()
+        let dt = CGFloat(min(0.5, max(0, now - lastFrameAt)))
+        lastFrameAt = now
+        tick(dt)
+        let next = frameInterval(visible: !isHidden && window.occlusionState.contains(.visible))
+        if abs(next - frameEvery) > 0.0001 { startFrames(next) }
+    }
+
+    /// 지금 몇 초마다 다시 그리면 충분한지. 보이는 동안은 끊겨 보이지 않게 60번
+    func frameInterval(visible: Bool) -> CGFloat {
+        guard visible else { return Pet.offFrame }
+        return state == .sleeping && message == nil && particles.isEmpty ? Pet.sleepFrame : Pet.fastFrame
     }
 
     // MARK: 화면 경계
@@ -1550,11 +1645,13 @@ final class Pet: NSObject {
         guard pendingMeeting == nil else { return }   // 회의 알림이 떠 있으면 가리지 않는다
         message = text
         messageTimer = duration
+        wakeFrames()
     }
 
     func set(_ s: PetState, for duration: CGFloat) {
         state = s
         stateTimer = duration
+        wakeFrames()
     }
 
     func jump(height: CGFloat) {
@@ -1562,6 +1659,7 @@ final class Pet: NSObject {
         vel.x = state == .walking ? vel.x : 0
         squash = -0.25
         state = .airborne
+        wakeFrames()
     }
 
     func pet() {
@@ -1677,6 +1775,7 @@ final class Pet: NSObject {
             window.orderOut(nil)
         } else {
             window.orderFrontRegardless()
+            wakeFrames()
             onHiddenAlert?(false)
             if pendingMeeting != nil { NSSound(named: "Glass")?.play() }
         }
@@ -2465,8 +2564,8 @@ final class Pet: NSObject {
             return p
         }
 
-        window.setFrameOrigin(origin)
-        view.needsDisplay = true
+        if window.frame.origin != origin { window.setFrameOrigin(origin) }
+        if !isHidden { view.needsDisplay = true }
     }
 
     /// 펫 눈 위치에서 마우스까지의 벡터 (화면 좌표)
@@ -2494,6 +2593,7 @@ final class Pet: NSObject {
     // MARK: 마우스
 
     func mouseDown(_ e: NSEvent) {
+        wakeFrames()
         lastInteraction = clock()
         let m = NSEvent.mouseLocation
         grabOffset = CGPoint(x: m.x - origin.x, y: m.y - origin.y)
@@ -3101,9 +3201,10 @@ final class Pet: NSObject {
 
     /// 토분 옆 작은 알약 모양 표 (집중 남은 시간, 슬랙)
     func drawPill(_ ctx: CGContext, _ text: String, at c: CGPoint) {
-        let str = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .bold),
-                                                                .foregroundColor: Config.lineColor])
-        let sz = str.size()
+        let (str, sz) = texts.laid("pill|" + text) {
+            NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .bold),
+                                                          .foregroundColor: Config.lineColor])
+        }
         let r = CGRect(x: c.x - sz.width / 2 - 7, y: c.y - sz.height / 2 - 3, width: sz.width + 14, height: sz.height + 6)
         let corner: CGFloat = 6   // 말풍선처럼 살짝만 둥글게 (알약 모양은 너무 동글동글해 보인다)
         let pill = CGPath(roundedRect: r, cornerWidth: corner, cornerHeight: corner, transform: nil)
@@ -3402,7 +3503,7 @@ final class Pet: NSObject {
         let text = growth.tagName
         // 이름이 길면 팻말을 넓히고 글씨를 조금 줄인다
         let size: CGFloat = text.count > 4 ? 8 : 9
-        let textW = NSAttributedString(string: text, attributes: [.font: NSFont.boldSystemFont(ofSize: size)]).size().width
+        let textW = texts.measure(text, bold: size).width
         let w = max(30, textW + 10)
         ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(3)
         ctx.move(to: CGPoint(x: 60, y: 0)); ctx.addLine(to: CGPoint(x: 60, y: 18)); ctx.strokePath()
@@ -4249,22 +4350,28 @@ final class Pet: NSObject {
     }
 
     func drawText(_ s: String, at p: CGPoint, size: CGFloat, color: NSColor) {
-        let str = NSAttributedString(string: s, attributes: [.font: NSFont.boldSystemFont(ofSize: size), .foregroundColor: color])
-        let sz = str.size()
-        str.draw(at: CGPoint(x: p.x - sz.width / 2, y: p.y - sz.height / 2))
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let t = texts.line(s, bold: size)
+        ctx.saveGState()
+        ctx.setFillColor(color.cgColor)
+        ctx.textMatrix = .identity
+        ctx.textPosition = CGPoint(x: p.x - t.size.width / 2, y: p.y - t.size.height / 2 + t.descent)
+        CTLineDraw(t.line, ctx)
+        ctx.restoreGState()
     }
 
     /// roof: 화면 위 끝(메뉴 막대 바로 밑)의 그림 좌표. 말풍선이 그 위로 넘치면 아래로 내려 식물에 겹쳐 띄운다
     func drawBubble(_ text: String, ctx: CGContext, top: CGFloat, roof: CGFloat = .greatestFiniteMagnitude) {
         let isMeeting = pendingMeeting != nil
-        let para = NSMutableParagraphStyle()
-        para.alignment = text.split(separator: "\n").count >= 3 ? .left : .center   // 목록은 왼쪽 정렬
-        para.lineSpacing = 2
-        let str = NSAttributedString(string: text, attributes: [
-            .font: NSFont.systemFont(ofSize: 14, weight: .semibold),
-            .foregroundColor: NSColor(calibratedWhite: 0.15, alpha: 1),
-            .paragraphStyle: para])
-        let sz = str.size()
+        let (str, sz) = texts.laid("bubble|" + text) {
+            let para = NSMutableParagraphStyle()
+            para.alignment = text.split(separator: "\n").count >= 3 ? .left : .center   // 목록은 왼쪽 정렬
+            para.lineSpacing = 2
+            return NSAttributedString(string: text, attributes: [
+                .font: NSFont.systemFont(ofSize: 14, weight: .semibold),
+                .foregroundColor: NSColor(calibratedWhite: 0.15, alpha: 1),
+                .paragraphStyle: para])
+        }
         let w = min(Config.windowSize.width - 8, sz.width + 28), h = sz.height + 16
         let rect = CGRect(x: cx - w / 2, y: max(gy + 16, min(top + 10, roof - 6 - h)), width: w, height: h)
         bubbleRect = rect.insetBy(dx: -4, dy: -4).union(CGRect(x: rect.minX, y: rect.minY - 12, width: rect.width, height: 12))
