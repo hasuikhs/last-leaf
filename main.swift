@@ -2714,8 +2714,20 @@ final class Pet: NSObject {
 
         // 밤하늘 별, 흐린 날 구름 (창 좌표)
         if decor, sc.part == .night, sc.sunny { drawStars(ctx) }
-        if decor, sc.part == .evening, sc.sunny { drawSunset(ctx, progress: sc.duskProgress) }
-        if decor, sc.sky == .cloudy { drawCloud(ctx, at: CGPoint(x: cx - 82 + sin(time * 0.25) * 8, y: gy + 178)) }
+        // 해 질 녘 해와 구름은 모양이 거의 안 바뀐다: 한 번 그려 둔 그림을 붙인다 (그라데이션·투명 레이어를 매 프레임 다시 그리지 않게)
+        if decor, sc.part == .evening, sc.sunny {
+            let minute = Int((sc.duskProgress * 120).rounded())   // 해는 1분에 한 번만 내려간다
+            drawSprite(ctx, key: "sunset|\(minute)", rect: CGRect(x: cx - 128, y: gy - 6, width: 84, height: 70)) { c in
+                drawSunset(c, progress: sc.duskProgress)
+            }
+        }
+        if decor, sc.sky == .cloudy {
+            let at = CGPoint(x: cx - 82 + sin(time * 0.25) * 8, y: gy + 178)
+            let box = CGRect(x: -32, y: -14, width: 64, height: 40)
+            drawSprite(ctx, key: "cloud", rect: box.offsetBy(dx: at.x, dy: at.y), anchor: box) { c in
+                drawCloud(c, at: .zero)
+            }
+        }
         endBackFade(ctx)
 
         // 해 질 녘에는 잎새 전체에 노을빛을 얹는다
@@ -2895,6 +2907,35 @@ final class Pet: NSObject {
             drawBubble(message, ctx: ctx, top: gy + bob + (plantTop + 24) * sy,
                        roof: (currentScreen.maxY - origin.y) / scale)
         }
+    }
+
+    // MARK: 그려 둔 그림 (스프라이트)
+
+    private var sprites: [String: CGImage] = [:]
+
+    /// draw 로 그린 그림을 화면 해상도 그대로 한 번만 그려 두고, 다음부터는 rect 자리에 붙인다.
+    /// anchor: 그림을 그릴 때 쓰는 자리 (rect 와 크기가 같다). 주지 않으면 rect 그대로 그린다
+    func drawSprite(_ ctx: CGContext, key: String, rect: CGRect, anchor: CGRect? = nil, draw: (CGContext) -> Void) {
+        let k = max(1, (ctx.ctm.a * ctx.ctm.a + ctx.ctm.b * ctx.ctm.b).squareRoot())   // 창 좌표 1pt 가 몇 픽셀인지
+        let space = window.colorSpace?.cgColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        let src = anchor ?? rect
+        let fullKey = "\(key)|\(k)|\(space.name.map { $0 as String } ?? "")|\(src.origin.x),\(src.origin.y)"
+        if sprites[fullKey] == nil {
+            if sprites.count > 32 { sprites.removeAll() }
+            let w = Int((src.width * k).rounded(.up)), h = Int((src.height * k).rounded(.up))
+            guard let bmp = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            else { draw(ctx); return }
+            bmp.scaleBy(x: k, y: k)
+            bmp.translateBy(x: -src.minX, y: -src.minY)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: bmp, flipped: false)
+            draw(bmp)
+            NSGraphicsContext.restoreGraphicsState()
+            sprites[fullKey] = bmp.makeImage()
+        }
+        guard let img = sprites[fullKey] else { draw(ctx); return }
+        ctx.draw(img, in: CGRect(x: rect.minX, y: rect.minY, width: CGFloat(img.width) / k, height: CGFloat(img.height) / k))
     }
 
     /// 배경 장식을 흐리게 그리기 시작/끝 (흐려지지 않았으면 아무것도 안 한다)
