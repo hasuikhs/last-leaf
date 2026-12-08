@@ -3640,12 +3640,21 @@ final class Pet: NSObject {
             ctx.drawRadialGradient(g, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [.drawsAfterEndLocation])
         }
         ctx.restoreGState()
-        if line > 0 { ctx.setStrokeColor(lineColor.cgColor); ctx.setLineWidth(line); ctx.addPath(path); ctx.strokePath() }
+        if line > 0 { ctx.setStrokeColor(lineColor.cgColor); ctx.setLineWidth(ow(line)); ctx.addPath(path); ctx.strokePath() }
     }
 
-    func fillStroke(_ ctx: CGContext, _ path: CGPath, _ fill: NSColor, width: CGFloat = 1.6) {
+    func fillStroke(_ ctx: CGContext, _ path: CGPath, _ fill: NSColor, width: CGFloat = 1.6, outline: Bool = true) {
         ctx.setFillColor(fill.cgColor); ctx.addPath(path); ctx.fillPath()
-        ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(width); ctx.addPath(path); ctx.strokePath()
+        ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(outline ? ow(width) : width); ctx.addPath(path); ctx.strokePath()
+    }
+
+    /// 화분에 핀 꽃은 잎·줄기·화분과 그림체를 맞춘다: 테두리는 잎만큼 굵게, 결·윤곽 같은 가는 선은 빼고 (도감 아이콘은 그대로 자세히)
+    var potStyle = false
+    func ow(_ w: CGFloat) -> CGFloat { potStyle && w >= 0.9 ? max(w, 1.2) : w }   // 큰 꽃잎 테두리만. 수국·물망초 같은 작은 꽃송이 테는 그대로 (굵히면 뭉개진다), 0 은 테두리 없음
+    /// 가는 장식 선: 화분에선 그리지 않는다 (색을 지워 둔다. 다음 선은 늘 색부터 정한다)
+    func fine(_ ctx: CGContext, _ w: CGFloat) {
+        ctx.setLineWidth(w)
+        if potStyle { ctx.setStrokeColor(NSColor.clear.cgColor) }
     }
 
     /// 뒤집힌 좌표계에서도 글자가 바로 보이게 쓴다
@@ -4331,7 +4340,7 @@ final class Pet: NSObject {
 
     func dot(_ ctx: CGContext, _ c: CGPoint, _ r: CGFloat, _ color: NSColor, line: Bool = true) {
         let p = CGPath(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2), transform: nil)
-        if line { fillStroke(ctx, p, color, width: 1) } else { ctx.setFillColor(color.cgColor); ctx.addPath(p); ctx.fillPath() }
+        if line { fillStroke(ctx, p, color, width: 1, outline: false) } else { ctx.setFillColor(color.cgColor); ctx.addPath(p); ctx.fillPath() }
     }
 
     /// 네 갈래 반짝이
@@ -4432,6 +4441,9 @@ final class Pet: NSObject {
         ctx.translateBy(x: c.x, y: c.y)
         ctx.scaleBy(x: scale, y: scale)
         let o = CGPoint.zero
+        let prevPot = potStyle
+        potStyle = !drawingIcon
+        defer { potStyle = prevPot }
         // 전설 꽃은 히든 꽃처럼 저마다의 후광을 두른다 (시들면 옅어진다. 네잎클로버는 잎 둘레에)
         let aura = 1 - wilt * 0.6, breathe = sin(time * 1.4)
         switch b {
@@ -4460,7 +4472,7 @@ final class Pet: NSObject {
                         ctx.drawLinearGradient(g, start: CGPoint(x: 2.5, y: 0), end: CGPoint(x: 2.5 + L, y: 0), options: [])
                     }
                     ctx.restoreGState()
-                    ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(0.85); ctx.addPath(p); ctx.strokePath()
+                    ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(0.85)); ctx.addPath(p); ctx.strokePath()
                     ctx.restoreGState()
                 }
             }
@@ -4472,7 +4484,7 @@ final class Pet: NSObject {
                 ctx.drawRadialGradient(g, startCenter: CGPoint(x: -1.4, y: 1.4), startRadius: 0, endCenter: .zero, endRadius: 5, options: [])
             }
             ctx.restoreGState()
-            ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1); ctx.addPath(button); ctx.strokePath()
+            ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(button); ctx.strokePath()
             for (r, n) in [(CGFloat(3.4), 11), (1.8, 6)] {
                 for i in 0..<n {
                     let a = CGFloat(i) / CGFloat(n) * 2 * .pi + r
@@ -4500,7 +4512,7 @@ final class Pet: NSObject {
                 ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor); ctx.setLineWidth(1.1)
                 ctx.move(to: CGPoint(x: -half * 0.5, y: base + 4)); ctx.addQuadCurve(to: CGPoint(x: tip.x - half * 0.3, y: tip.y - 5), control: CGPoint(x: -half * 0.75, y: (base + tip.y) / 2)); ctx.strokePath()
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.3); ctx.addPath(pt); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.3)); ctx.addPath(pt); ctx.strokePath()
                 ctx.setStrokeColor(deep.withAlphaComponent(0.55).cgColor); ctx.setLineWidth(0.8)
                 ctx.move(to: CGPoint(x: tip.x * 0.2, y: base + 1)); ctx.addLine(to: CGPoint(x: tip.x * 0.8, y: tip.y - 3)); ctx.strokePath()
             }
@@ -4547,10 +4559,10 @@ final class Pet: NSObject {
                 if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [root.cgColor, tip.cgColor] as CFArray, locations: [0.15, 0.7]) {
                     ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: L, y: 0), options: [.drawsAfterEndLocation])
                 }
-                ctx.setStrokeColor(vein.withAlphaComponent(0.45).cgColor); ctx.setLineWidth(0.6)
+                ctx.setStrokeColor(vein.withAlphaComponent(0.45).cgColor); fine(ctx, 0.6)
                 for dy in [CGFloat(-1.6), 0, 1.6] { ctx.move(to: CGPoint(x: 3.5, y: dy * 0.4)); ctx.addLine(to: CGPoint(x: L * 0.75, y: dy)); ctx.strokePath() }
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.05); ctx.addPath(pt); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.05)); ctx.addPath(pt); ctx.strokePath()
                 ctx.restoreGState()
             }
             dot(ctx, o, 3.9, fade(rgb(0.98, 0.72, 0.12)))
@@ -4571,7 +4583,7 @@ final class Pet: NSObject {
             // 도감에선 옆 꽃대에 하얀 홀씨 공이 함께 서고 홀씨 몇 개가 날아간다 (화분에선 열매로 따로 맺힌다)
             if drawingIcon {
                 // 도감: 꽃이 주인공. 뒤로 작은 홀씨 공이 살짝 겹쳐 서고, 밑동엔 톱니(사자 이빨) 잎이 벌어진다
-                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.8)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.8))
                 ctx.move(to: CGPoint(x: 3, y: -22)); ctx.addQuadCurve(to: CGPoint(x: 15, y: -2), control: CGPoint(x: 13, y: -14)); ctx.strokePath()
                 ctx.setLineWidth(2.2)
                 ctx.move(to: CGPoint(x: 3, y: -22)); ctx.addQuadCurve(to: CGPoint(x: 0, y: -8), control: CGPoint(x: 1, y: -15)); ctx.strokePath()
@@ -4588,23 +4600,23 @@ final class Pet: NSObject {
                     leaf.addQuadCurve(to: CGPoint(x: 3, y: -23), control: CGPoint(x: 3 + dir * L * 0.55, y: -25))
                     leaf.closeSubpath()
                     ctx.setFillColor(rgb(0.44, 0.68, 0.32).cgColor); ctx.addPath(leaf); ctx.fillPath()
-                    ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1); ctx.addPath(leaf); ctx.strokePath()
+                    ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(leaf); ctx.strokePath()
                 }
                 let puff = CGPoint(x: 15.5, y: 3.5)
                 dot(ctx, puff, 8.6, NSColor(white: 1, alpha: 0.9), line: false)
-                ctx.setStrokeColor(NSColor(white: 0.66, alpha: 0.95).cgColor); ctx.setLineWidth(0.6)
+                ctx.setStrokeColor(NSColor(white: 0.66, alpha: 0.95).cgColor); fine(ctx, 0.6)
                 for i in 0..<22 {
                     let a = CGFloat(i) / 22 * 2 * .pi + 0.1
                     let e = CGPoint(x: puff.x + cos(a) * 8.6, y: puff.y + sin(a) * 8.6)
                     ctx.move(to: puff); ctx.addLine(to: e); ctx.strokePath()
                     dot(ctx, e, 1.35, NSColor(white: 1, alpha: 1), line: false)
-                    ctx.setStrokeColor(NSColor(white: 0.66, alpha: 0.95).cgColor); ctx.setLineWidth(0.6)
+                    ctx.setStrokeColor(NSColor(white: 0.66, alpha: 0.95).cgColor); fine(ctx, 0.6)
                 }
                 ctx.setStrokeColor(NSColor(white: 0.55, alpha: 0.9).cgColor); ctx.setLineWidth(0.8)
                 ctx.addPath(CGPath(ellipseIn: CGRect(x: puff.x - 9.6, y: puff.y - 9.6, width: 19.2, height: 19.2), transform: nil)); ctx.strokePath()
                 dot(ctx, puff, 1.8, rgb(0.72, 0.62, 0.4), line: false)
                 let f = CGPoint(x: 26, y: 15)   // 날아가는 홀씨 하나
-                ctx.setStrokeColor(NSColor(white: 0.55, alpha: 0.95).cgColor); ctx.setLineWidth(0.7)
+                ctx.setStrokeColor(NSColor(white: 0.55, alpha: 0.95).cgColor); fine(ctx, 0.7)
                 ctx.move(to: CGPoint(x: f.x - 1.5, y: f.y - 4)); ctx.addLine(to: f); ctx.strokePath()
                 for j in 0..<6 {
                     let a = CGFloat(j) / 5 * 2.2 + 0.5
@@ -4629,10 +4641,10 @@ final class Pet: NSObject {
                     p.addLine(to: CGPoint(x: 0.5, y: W * 0.35))
                     p.closeSubpath()
                     if outline {   // 바깥 둘레용: 갈색 테만 굵게 (뒤에 깔고 위에 다시 칠한다)
-                        ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.5); ctx.addPath(p); ctx.strokePath()
+                        ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.5)); ctx.addPath(p); ctx.strokePath()
                     } else {
                         ctx.setFillColor(color.cgColor); ctx.addPath(p); ctx.fillPath()
-                        ctx.setStrokeColor(seam.cgColor); ctx.setLineWidth(0.5); ctx.addPath(p); ctx.strokePath()
+                        ctx.setStrokeColor(seam.cgColor); fine(ctx, 0.5); ctx.addPath(p); ctx.strokePath()
                     }
                     ctx.restoreGState()
                 }
@@ -4660,13 +4672,13 @@ final class Pet: NSObject {
                 if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors.map { $0.cgColor } as CFArray, locations: stops) {
                     ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: L * 1.05, options: [.drawsAfterEndLocation])
                 }
-                ctx.setStrokeColor(blotch.withAlphaComponent(0.75).cgColor); ctx.setLineWidth(0.6)   // 가는 줄무늬
+                ctx.setStrokeColor(blotch.withAlphaComponent(0.75).cgColor); fine(ctx, 0.6)   // 가는 줄무늬
                 for k in 0..<whiskers {
                     let a = (CGFloat(k) - CGFloat(whiskers - 1) / 2) * 0.32
                     ctx.move(to: CGPoint(x: 1.2, y: 0)); ctx.addLine(to: CGPoint(x: cos(a) * L * 0.48, y: sin(a) * L * 0.48)); ctx.strokePath()
                 }
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(p); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(p); ctx.strokePath()
                 ctx.restoreGState()
             }
             for (deg, L) in [(CGFloat(-125), CGFloat(13)), (-55, 12.5)] {   // 꽃 뒤로 둥근 톱니 잎 둘
@@ -4709,8 +4721,8 @@ final class Pet: NSObject {
                 }
                 lf.closeSubpath()
                 ctx.setFillColor(leafG.cgColor); ctx.addPath(lf); ctx.fillPath()
-                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1); ctx.addPath(lf); ctx.strokePath()
-                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.45).cgColor); ctx.setLineWidth(0.6)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(lf); ctx.strokePath()
+                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.45).cgColor); fine(ctx, 0.6)
                 ctx.move(to: CGPoint(x: 1, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.88, y: 0)); ctx.strokePath()
                 ctx.restoreGState()
             }
@@ -4728,7 +4740,7 @@ final class Pet: NSObject {
                     ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: inner + L, options: [.drawsAfterEndLocation])
                 }
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1); ctx.addPath(p); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(p); ctx.strokePath()
                 ctx.restoreGState()
             }
             for i in 0..<5 { rosePetal(CGFloat(i) / 5 * 2 * .pi + spin, inner: 2, len: 10, w: 6.8, dark: 0) }
@@ -4744,7 +4756,7 @@ final class Pet: NSObject {
                 if k == 0 { spiral.move(to: pt) } else { spiral.addLine(to: pt) }
             }
             ctx.setStrokeColor(rgb(0.4, 0.02, 0.08).cgColor); ctx.setLineWidth(1.5); ctx.addPath(spiral); ctx.strokePath()
-            ctx.setStrokeColor(edge.cgColor); ctx.setLineWidth(0.7); ctx.addPath(spiral); ctx.strokePath()
+            ctx.setStrokeColor(edge.cgColor); ctx.setLineWidth(potStyle ? 0.9 : 0.7); ctx.addPath(spiral); ctx.strokePath()
         case .lavender:
             // 라벤더: 은빛 도는 가는 잎 위로 꽃이삭 셋. 이삭은 마디마다 짙은 보라 꽃받침이 돌려 붙고 끝에 연보라 작은 꽃이 핀다.
             // 아래 마디는 띄엄띄엄, 위로 갈수록 촘촘하고 가늘어진다. 집중하는 동안 향기가 피어오른다
@@ -4769,7 +4781,7 @@ final class Pet: NSObject {
                         ctx.saveGState(); ctx.translateBy(x: dx * 1.7 * s, y: y); ctx.rotate(by: r)
                         let cal = CGPath(ellipseIn: CGRect(x: -1.25 * s, y: -0.6, width: 2.5 * s, height: 3.8 * s), transform: nil)
                         ctx.setFillColor((dx == 0 ? calyx.blended(withFraction: 0.15, of: .white) ?? calyx : calyx).cgColor); ctx.addPath(cal); ctx.fillPath()
-                        ctx.setStrokeColor(Config.potLine.withAlphaComponent(0.55).cgColor); ctx.setLineWidth(0.45); ctx.addPath(cal); ctx.strokePath()
+                        ctx.setStrokeColor(Config.potLine.withAlphaComponent(0.55).cgColor); fine(ctx, 0.45); ctx.addPath(cal); ctx.strokePath()
                         dot(ctx, CGPoint(x: 0, y: 3.4 * s), 0.95 * s, bloomC, line: false)   // 끝에 핀 작은 꽃
                         ctx.restoreGState()
                     }
@@ -4802,8 +4814,8 @@ final class Pet: NSObject {
                 }
                 leaf.closeSubpath()
                 ctx.setFillColor(leafG.cgColor); ctx.addPath(leaf); ctx.fillPath()
-                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1); ctx.addPath(leaf); ctx.strokePath()
-                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.45).cgColor); ctx.setLineWidth(0.6)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(leaf); ctx.strokePath()
+                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.45).cgColor); fine(ctx, 0.6)
                 ctx.move(to: CGPoint(x: 1, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.9, y: 0)); ctx.strokePath()
                 for k in 1...3 {
                     let x = L * CGFloat(k) * 0.2
@@ -4844,13 +4856,13 @@ final class Pet: NSObject {
                 h.addCurve(to: CGPoint(x: 0, y: -11), control1: CGPoint(x: -9, y: 5), control2: CGPoint(x: -7, y: -6))
                 h.addCurve(to: .zero, control1: CGPoint(x: 7, y: -6), control2: CGPoint(x: 9, y: 5))
                 ctx.setFillColor(leafG.cgColor); ctx.addPath(h); ctx.fillPath()
-                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(h); ctx.strokePath()   // 잎은 잎 테두리 색으로
-                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.5).cgColor); ctx.setLineWidth(0.6)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(h); ctx.strokePath()   // 잎은 잎 테두리 색으로
+                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.5).cgColor); fine(ctx, 0.6)
                 ctx.move(to: CGPoint(x: 0, y: -1)); ctx.addLine(to: CGPoint(x: 0, y: -9)); ctx.strokePath()
                 ctx.restoreGState()
             }
             // 덩굴손
-            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(0.9)
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.9))
             let tendril = CGMutablePath()
             tendril.move(to: CGPoint(x: 4, y: -9))
             tendril.addCurve(to: CGPoint(x: 15, y: -6), control1: CGPoint(x: 9, y: -12), control2: CGPoint(x: 14, y: -11))
@@ -4876,7 +4888,7 @@ final class Pet: NSObject {
                 }
                 ctx.restoreGState()
                 petalRing(ctx, n: 5, inner: 2.5, len: 10, width: 1.6, rot: .pi / 2, pointed: true, line: 0) { _ in NSColor.white.withAlphaComponent(0.55) }   // 별무늬
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(rim); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(rim); ctx.strokePath()
                 dot(ctx, o, 2.4, fade(rgb(1, 0.98, 0.9)), line: false)   // 하얀 목
                 for k in 0..<3 {
                     let a = CGFloat(k) * 2.1 + 0.4
@@ -4900,7 +4912,7 @@ final class Pet: NSObject {
                     ctx.move(to: CGPoint(x: -5, y: y0)); ctx.addQuadCurve(to: CGPoint(x: 5, y: y0 + 4.5), control: CGPoint(x: 0, y: y0 + 0.6)); ctx.strokePath()
                 }
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(bud); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(bud); ctx.strokePath()
                 petalRing(ctx, at: CGPoint(x: 0, y: -5), n: 5, inner: 0, len: 4.2, width: 1.6, rot: .pi / 2 + 0.3, pointed: true, line: 0.6) { _ in leafG }   // 꽃받침
             }
         case .lilyOfValley:
@@ -4917,16 +4929,16 @@ final class Pet: NSObject {
             if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [fade(rgb(0.34, 0.6, 0.3)).cgColor, fade(rgb(0.5, 0.76, 0.4)).cgColor] as CFArray, locations: [0, 1]) {
                 ctx.drawLinearGradient(g, start: CGPoint(x: -1, y: -10), end: CGPoint(x: -6, y: 26), options: [])
             }
-            ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.4).cgColor); ctx.setLineWidth(0.6)
+            ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.4).cgColor); fine(ctx, 0.6)
             for dx in [CGFloat(-2.5), 0, 2.5] {   // 나란히맥
                 ctx.move(to: CGPoint(x: -1, y: -9)); ctx.addQuadCurve(to: CGPoint(x: -6, y: 25), control: CGPoint(x: -5 + dx * 1.2, y: 8)); ctx.strokePath()
             }
             ctx.restoreGState()
-            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(leaf); ctx.strokePath()
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(leaf); ctx.strokePath()
             let stalk = CGMutablePath()
             stalk.move(to: CGPoint(x: 0, y: -4))
             stalk.addQuadCurve(to: CGPoint(x: 27, y: 6), control: CGPoint(x: 7, y: 31))
-            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.6); ctx.addPath(stalk); ctx.strokePath()
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.6)); ctx.addPath(stalk); ctx.strokePath()
             let bellLine = fade(rgb(0.5, 0.6, 0.44))
             for (i, t) in [CGFloat(0.4), 0.58, 0.74, 0.88, 0.99].enumerated() {
                 let a = (1 - t) * (1 - t), bq = 2 * (1 - t) * t, cq = t * t
@@ -4934,7 +4946,7 @@ final class Pet: NSObject {
                 ctx.saveGState()
                 ctx.translateBy(x: p.x, y: p.y)
                 ctx.rotate(by: sin(time * 1.6 + CGFloat(i)) * 0.08 + ring)
-                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(0.9)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.9))
                 ctx.move(to: .zero); ctx.addQuadCurve(to: CGPoint(x: 0, y: -4), control: CGPoint(x: 1.4, y: -1.4)); ctx.strokePath()
                 let s = 0.98 - CGFloat(i) * 0.09
                 if i == 4 {   // 맨 끝은 아직 동그란 봉오리
@@ -4980,7 +4992,7 @@ final class Pet: NSObject {
                 pt.closeSubpath()
                 fillRadial(ctx, pt, colors: [heart, heart, petal, light], stops: [0, 0.3, 0.5, 1], radius: L, line: 1.1)
                 ctx.saveGState(); ctx.addPath(pt); ctx.clip()
-                ctx.setStrokeColor(heart.withAlphaComponent(0.3).cgColor); ctx.setLineWidth(0.5)   // 단심에서 퍼지는 결
+                ctx.setStrokeColor(heart.withAlphaComponent(0.3).cgColor); fine(ctx, 0.5)   // 단심에서 퍼지는 결
                 for k in 0..<4 {
                     let a = -0.15 + CGFloat(k) * 0.24
                     ctx.move(to: CGPoint(x: 2, y: 0.4)); ctx.addLine(to: CGPoint(x: cos(a) * L * 0.9, y: sin(a) * L * 0.9 + 1)); ctx.strokePath()
@@ -5012,7 +5024,7 @@ final class Pet: NSObject {
                 fillStroke(ctx, lf, gloss, width: 1)
                 ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor); ctx.setLineWidth(1)   // 윤기
                 ctx.move(to: CGPoint(x: 3, y: 2)); ctx.addQuadCurve(to: CGPoint(x: 10, y: 2.2), control: CGPoint(x: 6.5, y: 3.6)); ctx.strokePath()
-                ctx.setStrokeColor(rgb(0.1, 0.28, 0.14).cgColor); ctx.setLineWidth(0.6)
+                ctx.setStrokeColor(rgb(0.1, 0.28, 0.14).cgColor); fine(ctx, 0.6)
                 ctx.move(to: CGPoint(x: 1, y: 0)); ctx.addLine(to: CGPoint(x: 12.5, y: 0)); ctx.strokePath()
                 ctx.restoreGState()
             }
@@ -5030,7 +5042,7 @@ final class Pet: NSObject {
                 ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.4).cgColor); ctx.setLineWidth(0.9)   // 윤기
                 ctx.move(to: CGPoint(x: inner + L * 0.55, y: W * 0.45)); ctx.addQuadCurve(to: CGPoint(x: inner + L * 0.85, y: -W * 0.1), control: CGPoint(x: inner + L * 0.85, y: W * 0.4)); ctx.strokePath()
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(p); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(p); ctx.strokePath()
                 ctx.restoreGState()
             }
             for i in 0..<6 { thickPetal(CGFloat(i) / 6 * 2 * .pi + spin, inner: 1.5, len: 10.5, w: 6.4, red) }
@@ -5052,7 +5064,7 @@ final class Pet: NSObject {
             // 딸기꽃: 꽃잎 사이로 초록 꽃받침 끝이 뾰족이, 동그란 흰 꽃잎 다섯, 가운데 노란 암술 단추를 수술이 둘러싼다.
             // 도감에선 톱니 세 잎과 옆 꽃자루에 매달린 빨간 딸기가 함께 선다 (화분에선 열매로 따로 맺힌다)
             if drawingIcon {
-                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(2)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(2))
                 // 도감: 꽃이 주인공. 바로 아래 오른쪽에 통통한 딸기가 매달리고, 왼쪽에 톱니 세 잎이 받친다
                 ctx.move(to: CGPoint(x: 0, y: -24)); ctx.addQuadCurve(to: CGPoint(x: 0, y: -4), control: CGPoint(x: -2, y: -14)); ctx.strokePath()
                 ctx.move(to: CGPoint(x: 0, y: -24)); ctx.addQuadCurve(to: CGPoint(x: 11, y: -4), control: CGPoint(x: 10, y: -16)); ctx.strokePath()
@@ -5071,7 +5083,7 @@ final class Pet: NSObject {
                     }
                     leaf.closeSubpath()
                     fillStroke(ctx, leaf, fade(rgb(0.4, 0.66, 0.3)), width: 0.9)
-                    ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.5).cgColor); ctx.setLineWidth(0.6)
+                    ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.5).cgColor); fine(ctx, 0.6)
                     ctx.move(to: CGPoint(x: 1, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.85, y: 0)); ctx.strokePath()
                     ctx.restoreGState()
                 }
@@ -5099,7 +5111,7 @@ final class Pet: NSObject {
                     ctx.drawRadialGradient(g, startCenter: CGPoint(x: bc.x - 2.5, y: bc.y + 1), startRadius: 0, endCenter: CGPoint(x: bc.x, y: bc.y - 2), endRadius: 11, options: [.drawsAfterEndLocation])
                 }
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(berry); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(berry); ctx.strokePath()
                 for (x, y) in [(-3.5, 1.5), (0.0, 2.0), (3.5, 1.5), (-2.0, -2.5), (2.0, -2.5), (0.0, -6.0), (-4.5, -1.0), (4.5, -1.0)] {
                     dot(ctx, CGPoint(x: bc.x + x, y: bc.y + y), 0.6, rgb(1, 0.9, 0.5), line: false)
                 }
@@ -5122,8 +5134,8 @@ final class Pet: NSObject {
                         ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 14, options: [])
                     }
                     ctx.restoreGState()
-                    ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.2); ctx.addPath(petal); ctx.strokePath()
-                    ctx.setStrokeColor(heart.withAlphaComponent(0.7).cgColor); ctx.setLineWidth(0.6)   // 가는 꽃잎 줄무늬
+                    ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.2)); ctx.addPath(petal); ctx.strokePath()
+                    ctx.setStrokeColor(heart.withAlphaComponent(0.7).cgColor); ctx.setLineWidth(0.6)   // 가는 꽃잎 줄무늬 (마음에 들어 한 달맞이꽃은 화분에서도 그대로)
                     for dy in [CGFloat(-3.2), 0, 3.2] { ctx.move(to: CGPoint(x: 3, y: dy * 0.3)); ctx.addLine(to: CGPoint(x: 9.5, y: dy)); ctx.strokePath() }
                     ctx.restoreGState()
                 }
@@ -5168,7 +5180,7 @@ final class Pet: NSObject {
                     ctx.move(to: CGPoint(x: -5, y: y0)); ctx.addQuadCurve(to: CGPoint(x: 5, y: y0 + 5.5), control: CGPoint(x: 0, y: y0 + 1)); ctx.strokePath()
                 }
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(bud); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(bud); ctx.strokePath()
                 // 꽃받침 둘: 아래쪽을 감싸 올라가고 가장자리가 붉다
                 for side in [CGFloat(-1), 1] {
                     let sep = CGMutablePath()
@@ -5212,7 +5224,7 @@ final class Pet: NSObject {
                 ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.55).cgColor); ctx.setLineWidth(0.9)   // 진주빛 윤
                 ctx.move(to: CGPoint(x: 4, y: W * 0.35)); ctx.addQuadCurve(to: CGPoint(x: L * 0.8, y: W * 0.3), control: CGPoint(x: L * 0.5, y: W * 0.75)); ctx.strokePath()
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1); ctx.addPath(pt); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(pt); ctx.strokePath()
                 ctx.restoreGState()
             }
             let pearl = CGPath(ellipseIn: CGRect(x: -3.8, y: -3.8, width: 7.6, height: 7.6), transform: nil)
@@ -5232,7 +5244,7 @@ final class Pet: NSObject {
                     let lf = CGMutablePath()
                     lf.move(to: .zero); lf.addQuadCurve(to: CGPoint(x: 4.6, y: 0), control: CGPoint(x: 2.3, y: 1.8)); lf.addQuadCurve(to: .zero, control: CGPoint(x: 2.3, y: -1.8))
                     ctx.setFillColor(fade(rgb(0.62, 0.82, 0.38)).cgColor); ctx.addPath(lf); ctx.fillPath()
-                    ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(0.6); ctx.addPath(lf); ctx.strokePath()
+                    ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.6)); ctx.addPath(lf); ctx.strokePath()
                     ctx.restoreGState()
                 }
                 for t in [CGFloat(0.42), 0.7, 0.97] {
@@ -5268,7 +5280,7 @@ final class Pet: NSObject {
                     if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [throat.cgColor, pink.cgColor, light.cgColor] as CFArray, locations: [0.05, 0.45, 1]) {
                         ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: L, options: [.drawsAfterEndLocation])
                     }
-                    ctx.setStrokeColor(throat.withAlphaComponent(0.35).cgColor); ctx.setLineWidth(0.5)   // 꽃잎 결
+                    ctx.setStrokeColor(throat.withAlphaComponent(0.35).cgColor); fine(ctx, 0.5)   // 꽃잎 결
                     ctx.move(to: CGPoint(x: 2, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.85, y: 0)); ctx.strokePath()
                     if i == 0 {   // 윗꽃잎 점무늬
                         for (x, y) in [(3.2, 0.0), (4.4, 1.4), (4.4, -1.4), (5.8, 0.4), (5.6, -2.2), (3.4, 2.0)] {
@@ -5276,7 +5288,7 @@ final class Pet: NSObject {
                         }
                     }
                     ctx.restoreGState()
-                    ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(pt); ctx.strokePath()
+                    ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(pt); ctx.strokePath()
                     ctx.restoreGState()
                 }
                 ctx.setStrokeColor(deep.cgColor); ctx.setLineWidth(0.8)
@@ -5306,7 +5318,7 @@ final class Pet: NSObject {
                     ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: L, y: 0), options: [])
                 }
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(0.7); ctx.addPath(nd); ctx.strokePath()
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.7)); ctx.addPath(nd); ctx.strokePath()
                 ctx.restoreGState()
             }
             let pale = color.blended(withFraction: 0.5, of: .white) ?? color
@@ -5326,10 +5338,10 @@ final class Pet: NSObject {
                         if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [pale.cgColor, color.cgColor] as CFArray, locations: [0.15, 0.7]) {
                             ctx.drawRadialGradient(g, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: L, options: [.drawsAfterEndLocation])
                         }
-                        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor); ctx.setLineWidth(0.5)   // 비단결
+                        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35).cgColor); fine(ctx, 0.5)   // 비단결
                         for dy in [CGFloat(-2), 0, 2] { ctx.move(to: CGPoint(x: 3, y: dy * 0.4)); ctx.addLine(to: CGPoint(x: L * 0.8, y: dy)); ctx.strokePath() }
                         ctx.restoreGState()
-                        ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(pt); ctx.strokePath()
+                        ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(pt); ctx.strokePath()
                         ctx.restoreGState()
                     }
                     for i in 0..<12 {   // 소복한 수술
@@ -5377,7 +5389,7 @@ final class Pet: NSObject {
                     ctx.setFillColor(fade(.white).cgColor)
                     ctx.fillEllipse(in: CGRect(x: p.x + cos(a) * r * 0.6 - r * 0.55, y: p.y + sin(a) * r * 0.6 - r * 0.55, width: r * 1.1, height: r * 1.1))
                 }
-                ctx.setStrokeColor(rgb(0.72, 0.74, 0.7).withAlphaComponent(0.8).cgColor); ctx.setLineWidth(0.4)
+                ctx.setStrokeColor(rgb(0.72, 0.74, 0.7).withAlphaComponent(0.8).cgColor); fine(ctx, 0.4)
                 ctx.addPath(CGPath(ellipseIn: CGRect(x: p.x - r * 1.15, y: p.y - r * 1.15, width: r * 2.3, height: r * 2.3), transform: nil)); ctx.strokePath()
                 dot(ctx, p, 0.45, fade(rgb(0.86, 0.84, 0.62)), line: false)
                 if i % 3 == 1 {   // 곁에 맺힌 봉오리
@@ -5398,10 +5410,10 @@ final class Pet: NSObject {
                     if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [base.cgColor, tip.cgColor] as CFArray, locations: [0.1, 0.9]) {
                         ctx.drawLinearGradient(g, start: CGPoint(x: inner, y: 0), end: CGPoint(x: inner + L, y: 0), options: [])
                     }
-                    ctx.setStrokeColor(base.withAlphaComponent(0.8).cgColor); ctx.setLineWidth(0.6)   // 가운데 홈
+                    ctx.setStrokeColor(base.withAlphaComponent(0.8).cgColor); fine(ctx, 0.6)   // 가운데 홈
                     ctx.move(to: CGPoint(x: inner + 1, y: 0)); ctx.addLine(to: CGPoint(x: inner + L * 0.72, y: 0)); ctx.strokePath()
                     ctx.restoreGState()
-                    ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(0.7); ctx.addPath(p); ctx.strokePath()
+                    ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(0.7)); ctx.addPath(p); ctx.strokePath()
                     ctx.restoreGState()
                 }
             }
@@ -5420,7 +5432,7 @@ final class Pet: NSObject {
                 p.addQuadCurve(to: CGPoint(x: 12, y: 0), control: CGPoint(x: 6.5, y: 7))
                 p.addQuadCurve(to: CGPoint(x: 1, y: 0), control: CGPoint(x: 6.5, y: -7))
                 fillRadial(ctx, p, colors: [fade(rgb(1, 0.98, 0.86)), fade(rgb(0.99, 0.94, 0.62)), fade(rgb(0.98, 0.88, 0.46))], stops: [0, 0.55, 1], radius: 12, line: 1.6)
-                ctx.setStrokeColor(rgb(0.9, 0.8, 0.4).withAlphaComponent(0.6).cgColor); ctx.setLineWidth(0.6)
+                ctx.setStrokeColor(rgb(0.9, 0.8, 0.4).withAlphaComponent(0.6).cgColor); fine(ctx, 0.6)
                 ctx.move(to: CGPoint(x: 3, y: 0)); ctx.addLine(to: CGPoint(x: 9.5, y: 0)); ctx.strokePath()
                 ctx.restoreGState()
             }
@@ -5442,7 +5454,7 @@ final class Pet: NSObject {
             // 봉숭아: 곧은 줄기에 톱니진 가는 잎이 어긋나고, 잎겨드랑이마다 꽃이 짧은 꽃자루에 매달린다.
             // 꽃은 둥근 고깔(윗꽃잎) 아래로 넓은 날개 꽃잎 둘이 하트처럼 벌어지고, 목은 하얗다. 뒤로 꿀주머니 꽁지가 말린다
             let colors = [fade(rgb(0.93, 0.22, 0.38)), fade(rgb(0.98, 0.5, 0.62)), fade(rgb(0.86, 0.16, 0.3))]
-            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(2.6)
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(2.6))
             ctx.move(to: CGPoint(x: 0, y: -8)); ctx.addLine(to: CGPoint(x: 0, y: 15)); ctx.strokePath()
             ctx.setStrokeColor(fade(rgb(0.55, 0.75, 0.4)).cgColor); ctx.setLineWidth(1.4)
             ctx.move(to: CGPoint(x: 0, y: -8)); ctx.addLine(to: CGPoint(x: 0, y: 15)); ctx.strokePath()
@@ -5458,21 +5470,21 @@ final class Pet: NSObject {
                 }
                 lf.closeSubpath()
                 ctx.setFillColor(fade(rgb(0.42, 0.68, 0.32)).cgColor); ctx.addPath(lf); ctx.fillPath()
-                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(0.9); ctx.addPath(lf); ctx.strokePath()
-                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.4).cgColor); ctx.setLineWidth(0.5)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.9)); ctx.addPath(lf); ctx.strokePath()
+                ctx.setStrokeColor(Config.leafLine.withAlphaComponent(0.4).cgColor); fine(ctx, 0.5)
                 ctx.move(to: CGPoint(x: 1, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.85, y: 0)); ctx.strokePath()
                 ctx.restoreGState()
             }
             for (i, (node, at)) in [(CGPoint(x: 0, y: -2), CGPoint(x: -8, y: -3)), (CGPoint(x: 0, y: 3), CGPoint(x: 8.5, y: 1)), (CGPoint(x: 0, y: 12), CGPoint(x: -4, y: 12.5))].enumerated() {
                 let col = colors[i], side: CGFloat = at.x < 0 ? -1 : 1
                 let deep = col.blended(withFraction: 0.25, of: .black) ?? col, pale = col.blended(withFraction: 0.4, of: .white) ?? col
-                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(0.9)   // 꽃자루
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.9))   // 꽃자루
                 ctx.move(to: node); ctx.addQuadCurve(to: CGPoint(x: at.x - side * 1.5, y: at.y + 3), control: CGPoint(x: (node.x + at.x) / 2, y: node.y + 3)); ctx.strokePath()
                 ctx.saveGState(); ctx.translateBy(x: at.x, y: at.y); ctx.rotate(by: side * -0.15 + spin); ctx.scaleBy(x: i == 2 ? 0.85 : 1, y: i == 2 ? 0.85 : 1)
                 let spur = CGMutablePath()   // 꿀주머니 꽁지
                 spur.move(to: CGPoint(x: -side * 1, y: 3.5)); spur.addQuadCurve(to: CGPoint(x: -side * 6.5, y: 6.4), control: CGPoint(x: -side * 5.5, y: 3))
                 spur.addQuadCurve(to: CGPoint(x: -side * 5, y: 8), control: CGPoint(x: -side * 7.4, y: 8.4))
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(2.4); ctx.addPath(spur); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(2.4)); ctx.addPath(spur); ctx.strokePath()
                 ctx.setStrokeColor(deep.cgColor); ctx.setLineWidth(1.2); ctx.addPath(spur); ctx.strokePath()
                 // 고깔 윗꽃잎
                 let hood = CGMutablePath()
@@ -5487,7 +5499,7 @@ final class Pet: NSObject {
                     wing.addCurve(to: CGPoint(x: sx * 1, y: -8.2), control1: CGPoint(x: sx * 7.8, y: 2.4), control2: CGPoint(x: sx * 7.4, y: -6.8))
                     wing.addQuadCurve(to: CGPoint(x: 0, y: 0.8), control: CGPoint(x: sx * 0.2, y: -4))
                     fillRadial(ctx, wing, colors: [pale, col, deep], stops: [0, 0.5, 1], center: CGPoint(x: 0, y: -0.5), radius: 9, line: 1)
-                    ctx.setStrokeColor(deep.withAlphaComponent(0.45).cgColor); ctx.setLineWidth(0.5)   // 꽃잎 결
+                    ctx.setStrokeColor(deep.withAlphaComponent(0.45).cgColor); fine(ctx, 0.5)   // 꽃잎 결
                     ctx.move(to: CGPoint(x: sx * 0.6, y: -0.5)); ctx.addQuadCurve(to: CGPoint(x: sx * 3.6, y: -6.4), control: CGPoint(x: sx * 3.6, y: -1.6)); ctx.strokePath()
                 }
                 dot(ctx, CGPoint(x: 0, y: 0.2), 1.6, fade(rgb(1, 0.94, 0.9)), line: false)   // 하얀 목
@@ -5531,10 +5543,10 @@ final class Pet: NSObject {
                 if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [fade(rgb(1, 0.97, 0.97)).cgColor, pale.cgColor, pink.cgColor] as CFArray, locations: [0, 0.45, 0.95]) {
                     ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: 0, y: len), options: [])
                 }
-                ctx.setStrokeColor(pink.withAlphaComponent(0.35).cgColor); ctx.setLineWidth(0.5)   // 꽃잎 결
+                ctx.setStrokeColor(pink.withAlphaComponent(0.35).cgColor); fine(ctx, 0.5)   // 꽃잎 결
                 for dx in [CGFloat(-1.6), 0, 1.6] { ctx.move(to: CGPoint(x: dx * 0.3, y: 1)); ctx.addLine(to: CGPoint(x: dx, y: len * 0.85)); ctx.strokePath() }
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(pt); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(pt); ctx.strokePath()
                 ctx.restoreGState()
             }
         case .peony:
@@ -5579,8 +5591,8 @@ final class Pet: NSObject {
                 ctx.drawLinearGradient(g, start: CGPoint(x: -3.6, y: 0), end: CGPoint(x: 3.6, y: 0), options: [])
             }
             ctx.restoreGState()
-            ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(calyx); ctx.strokePath()
-            ctx.setStrokeColor(rgb(0.36, 0.54, 0.34).cgColor); ctx.setLineWidth(0.6)
+            ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(calyx); ctx.strokePath()
+            ctx.setStrokeColor(rgb(0.36, 0.54, 0.34).cgColor); fine(ctx, 0.6)
             for x in [CGFloat(-1.2), 1.2] { ctx.move(to: CGPoint(x: x * 0.8, y: -11)); ctx.addLine(to: CGPoint(x: x, y: -3)); ctx.strokePath() }
             for side in [CGFloat(-1), 1] {   // 밑동의 작은 턱잎
                 let br = CGMutablePath()
@@ -5672,7 +5684,7 @@ final class Pet: NSObject {
                     scale.addQuadCurve(to: CGPoint(x: p.x - 1.8 * k, y: p.y + 2.6 * k), control: CGPoint(x: p.x - 1.9 * k, y: p.y + 0.6 * k))
                     scale.addQuadCurve(to: CGPoint(x: p.x + 0.2 * k, y: p.y + 1.2 * k), control: CGPoint(x: p.x - 0.4 * k, y: p.y + 2.4 * k))
                     ctx.setFillColor(wax.cgColor); ctx.addPath(scale); ctx.fillPath()
-                    ctx.setStrokeColor(rim.cgColor); ctx.setLineWidth(0.7); ctx.addPath(scale); ctx.strokePath()
+                    ctx.setStrokeColor(rim.cgColor); fine(ctx, 0.7); ctx.addPath(scale); ctx.strokePath()
                 }
                 ctx.saveGState(); ctx.translateBy(x: b.x, y: b.y); ctx.rotate(by: tilt + spin); ctx.scaleBy(x: k, y: k)
                 let bell = CGMutablePath()
@@ -5686,7 +5698,7 @@ final class Pet: NSObject {
                 if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [wax.cgColor, wax.cgColor, shade.cgColor] as CFArray, locations: [0, 0.5, 1]) {
                     ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: 0.5), end: CGPoint(x: 0, y: -12.5), options: [])
                 }
-                ctx.setStrokeColor(shade.cgColor); ctx.setLineWidth(0.6)   // 꽃잎 결
+                ctx.setStrokeColor(shade.cgColor); fine(ctx, 0.6)   // 꽃잎 결
                 for x in [CGFloat(-2.6), 0, 2.6] { ctx.move(to: CGPoint(x: x * 0.3, y: -1.5)); ctx.addLine(to: CGPoint(x: x, y: -11.5)); ctx.strokePath() }
                 ctx.setFillColor(NSColor.white.cgColor); ctx.fillEllipse(in: CGRect(x: -3.6, y: -7, width: 1.5, height: 4.4))   // 윤기
                 ctx.restoreGState()
@@ -5731,7 +5743,7 @@ final class Pet: NSObject {
             }
             let vine = CGMutablePath()
             vine.move(to: p0); vine.addCurve(to: p3, control1: c1, control2: c2)
-            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(2.8); ctx.addPath(vine); ctx.strokePath()
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(2.8)); ctx.addPath(vine); ctx.strokePath()
             ctx.setStrokeColor(fade(rgb(0.6, 0.52, 0.32)).cgColor); ctx.setLineWidth(1.4); ctx.addPath(vine); ctx.strokePath()
             // 덩굴 잎: 작은 잎이 마주 난다
             for (k, t) in [CGFloat(0.25), 0.58].enumerated() {
@@ -5743,7 +5755,7 @@ final class Pet: NSObject {
             func trumpet(at: CGPoint, angle: CGFloat, s: CGFloat) {
                 ctx.saveGState()
                 ctx.translateBy(x: at.x, y: at.y); ctx.rotate(by: angle); ctx.scaleBy(x: s, y: s)
-                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1))
                 ctx.move(to: .zero); ctx.addLine(to: CGPoint(x: 0, y: -2.5)); ctx.strokePath()   // 꽃자루
                 ctx.translateBy(x: 0, y: -2.5)
                 // 꽃통: 아래로 갈수록 벌어진다 (위는 짙은 주홍)
@@ -5758,7 +5770,7 @@ final class Pet: NSObject {
                     ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: 0, y: -8), options: [])
                 }
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1); ctx.addPath(tube); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1)); ctx.addPath(tube); ctx.strokePath()
                 // 입: 둥근 꽃잎 다섯 갈래가 벌어진 나팔 (조금 아래에서 올려다본 모습)
                 ctx.translateBy(x: 0, y: -9.6); ctx.scaleBy(x: 1, y: 0.66)
                 let mouth = CGMutablePath()
@@ -5766,10 +5778,10 @@ final class Pet: NSObject {
                     let a = CGFloat(k) / 5 * 2 * .pi + .pi / 2
                     mouth.addEllipse(in: CGRect(x: cos(a) * 2.9 - 3, y: sin(a) * 2.9 - 3, width: 6, height: 6))
                 }
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(2); ctx.addPath(mouth); ctx.strokePath()
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(2)); ctx.addPath(mouth); ctx.strokePath()
                 ctx.setFillColor(orange.cgColor); ctx.addPath(mouth); ctx.fillPath()
                 ctx.setFillColor(throat.cgColor); ctx.fillEllipse(in: CGRect(x: -2.3, y: -2.3, width: 4.6, height: 4.6))
-                ctx.setStrokeColor(deep.cgColor); ctx.setLineWidth(0.7)   // 목에 붉은 줄
+                ctx.setStrokeColor(deep.cgColor); fine(ctx, 0.7)   // 목에 붉은 줄
                 for k in 0..<5 {
                     let a = CGFloat(k) / 5 * 2 * .pi + .pi / 2
                     ctx.move(to: .zero); ctx.addLine(to: CGPoint(x: cos(a) * 3.4, y: sin(a) * 3.4)); ctx.strokePath()
@@ -5800,7 +5812,7 @@ final class Pet: NSObject {
             let p0 = CGPoint(x: -6, y: -6), p1 = CGPoint(x: 4, y: 26), p2 = CGPoint(x: 30, y: 10)
             let arch = CGMutablePath()
             arch.move(to: p0); arch.addQuadCurve(to: p2, control: p1)
-            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(2.4); ctx.addPath(arch); ctx.strokePath()
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(2.4)); ctx.addPath(arch); ctx.strokePath()
             ctx.setStrokeColor(rgb(0.62, 0.5, 0.46).cgColor); ctx.setLineWidth(1.2); ctx.addPath(arch); ctx.strokePath()
             let pink = fade(rgb(0.95, 0.36, 0.58)), deep = fade(rgb(0.82, 0.2, 0.44)), light = fade(rgb(1, 0.62, 0.76))
             for (i, t) in [CGFloat(0.3), 0.5, 0.68, 0.84].enumerated() {
@@ -5810,7 +5822,7 @@ final class Pet: NSObject {
                 let swing = sin(time * 1.5 + CGFloat(i) * 0.9) * 0.08
                 ctx.saveGState()
                 ctx.translateBy(x: at.x, y: at.y); ctx.rotate(by: swing)
-                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(0.9)
+                ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(0.9))
                 ctx.move(to: .zero); ctx.addLine(to: CGPoint(x: 0, y: -3 * s)); ctx.strokePath()   // 꽃자루
                 ctx.translateBy(x: 0, y: -3 * s); ctx.scaleBy(x: s, y: s)
                 // 주머니: 위가 두 갈래로 볼록하고 아래로 모인다
@@ -5823,8 +5835,8 @@ final class Pet: NSObject {
                     ctx.drawLinearGradient(g, start: CGPoint(x: -3, y: 1), end: CGPoint(x: 2, y: -11), options: [])
                 }
                 ctx.restoreGState()
-                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.1); ctx.addPath(sac); ctx.strokePath()
-                ctx.setStrokeColor(deep.withAlphaComponent(0.7).cgColor); ctx.setLineWidth(0.7)   // 가운데 접힌 금
+                ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(ow(1.1)); ctx.addPath(sac); ctx.strokePath()
+                ctx.setStrokeColor(deep.withAlphaComponent(0.7).cgColor); fine(ctx, 0.7)   // 가운데 접힌 금
                 ctx.move(to: CGPoint(x: 0, y: -1.5)); ctx.addLine(to: CGPoint(x: 0, y: -8)); ctx.strokePath()
                 // 뒤로 말린 바깥 꽃잎 끝
                 for side in [CGFloat(-1), 1] {
@@ -5864,7 +5876,7 @@ final class Pet: NSObject {
                 pt.addQuadCurve(to: CGPoint(x: L, y: 0), control: CGPoint(x: L * 0.45, y: W))
                 pt.addQuadCurve(to: CGPoint(x: 1, y: 0), control: CGPoint(x: L * 0.45, y: -W))
                 fillRadial(ctx, pt, colors: [base, tip], stops: [0.15, 1], radius: L, line: 1.2)
-                ctx.setStrokeColor(rgb(0.6, 0.04, 0.1).withAlphaComponent(0.45).cgColor); ctx.setLineWidth(0.6)   // 잎맥
+                ctx.setStrokeColor(rgb(0.6, 0.04, 0.1).withAlphaComponent(0.45).cgColor); fine(ctx, 0.6)   // 잎맥
                 ctx.move(to: CGPoint(x: 2, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.85, y: 0)); ctx.strokePath()
                 for k in 1...2 {
                     let x = L * CGFloat(k) * 0.28
@@ -5912,7 +5924,7 @@ final class Pet: NSObject {
             vine.move(to: CGPoint(x: 0, y: -7))
             vine.addCurve(to: CGPoint(x: -6, y: 8), control1: CGPoint(x: -7, y: -2), control2: CGPoint(x: -2, y: 3))
             vine.addCurve(to: CGPoint(x: -7, y: 22), control1: CGPoint(x: -10, y: 13), control2: CGPoint(x: -3, y: 17))
-            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(3.2); ctx.addPath(vine); ctx.strokePath()
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(3.2)); ctx.addPath(vine); ctx.strokePath()
             ctx.setStrokeColor(bark.cgColor); ctx.setLineWidth(1.8); ctx.addPath(vine); ctx.strokePath()
             ctx.setStrokeColor(bark.cgColor); ctx.setLineWidth(1.1)
             for (from, to) in [(CGPoint(x: -3.4, y: 1.5), CGPoint(x: -8.6, y: 0.6)), (CGPoint(x: -4.2, y: 5), CGPoint(x: -0.4, y: 7.4)),
@@ -5940,7 +5952,7 @@ final class Pet: NSObject {
             let stormy = sc.sky == .rain || sc.sky == .snow
             let sway = stormy ? sin(time * 4.2) * 0.2 + sin(time * 9.7) * 0.06 : sin(time * 1.2) * 0.08
             let node = CGPoint(x: -7.2, y: 13.5), hang = CGPoint(x: 2.6, y: 15.2)
-            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.3)
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.3))
             ctx.move(to: node); ctx.addQuadCurve(to: hang, control: CGPoint(x: -2, y: 18.6)); ctx.strokePath()
             ctx.saveGState()
             ctx.translateBy(x: hang.x, y: hang.y); ctx.rotate(by: 0.18 + sway); ctx.scaleBy(x: 1.25, y: 1.25)   // 마지막 잎새가 주인공: 크게
@@ -5962,8 +5974,8 @@ final class Pet: NSObject {
                 ctx.drawRadialGradient(g, startCenter: CGPoint(x: 0, y: -1), startRadius: 0, endCenter: CGPoint(x: 0, y: -1), endRadius: 12.5, options: [])
             }
             ctx.restoreGState()
-            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(1.2); ctx.addPath(leaf); ctx.strokePath()
-            ctx.setStrokeColor(rgb(0.86, 0.9, 0.6).withAlphaComponent(0.8).cgColor); ctx.setLineWidth(0.7)   // 잎맥
+            ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.2)); ctx.addPath(leaf); ctx.strokePath()
+            ctx.setStrokeColor(rgb(0.86, 0.9, 0.6).withAlphaComponent(0.8).cgColor); fine(ctx, 0.7)   // 잎맥
             for deg in [CGFloat(-60), 0, 60] {
                 let a = deg * .pi / 180
                 ctx.move(to: CGPoint(x: 0, y: -0.5)); ctx.addLine(to: CGPoint(x: sin(a) * 9.6, y: -cos(a) * 9.6)); ctx.strokePath()
@@ -5995,7 +6007,7 @@ final class Pet: NSObject {
                 }
                 ctx.restoreGState()
                 ctx.setStrokeColor(rgb(0.6, 0.38, 0.05).cgColor); ctx.setLineWidth(0.8); ctx.addPath(p); ctx.strokePath()
-                ctx.setStrokeColor(rgb(1, 0.98, 0.8).withAlphaComponent(0.7).cgColor); ctx.setLineWidth(0.5)   // 가운데 결
+                ctx.setStrokeColor(rgb(1, 0.98, 0.8).withAlphaComponent(0.7).cgColor); fine(ctx, 0.5)   // 가운데 결
                 ctx.move(to: CGPoint(x: 3, y: 0)); ctx.addLine(to: CGPoint(x: L * 0.75, y: 0)); ctx.strokePath()
                 ctx.restoreGState()
             }
