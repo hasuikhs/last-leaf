@@ -9,6 +9,12 @@ Mac 화면 아래에 사는 작은 화분 친구예요.
 | --- | --- | --- |
 | macOS 13 Ventura 이상 (Apple 실리콘·Intel, Windows 불가) | 인터넷 | 1분쯤 |
 
+**바로 설치** · 터미널에 붙여 넣고 `Enter`를 누르면 끝이에요. ([자세히](#21-한-줄로-설치-추천))
+
+```
+curl -fsSL https://raw.githubusercontent.com/hasuikhs/last-leaf/main/get.sh | zsh
+```
+
 ## 목차
 
 1. [주요 기능](#1-주요-기능)

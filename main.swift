@@ -395,7 +395,12 @@ struct Scene: Equatable {
     static var seollalCache: [String: Bool] = [:]
 }
 
-/// Open-Meteo 에서 정한 도시의 현재 날씨를 30분마다 받아 온다 (도시 이름과 대략의 좌표만 보낸다)
+extension Array {
+    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
+}
+
+/// Open-Meteo 에서 정한 도시의 현재 날씨를 15분마다 받아 온다 (대략의 좌표만 보낸다).
+/// 모델 하나의 '지금'만 보면 오다 그친 비·약한 비를 흐림으로 놓치기 쉬워서, 두 모델의 지난 1시간 강수도 함께 본다
 final class WeatherService {
     var lat: Double?
     var lon: Double?
@@ -403,7 +408,7 @@ final class WeatherService {
     private var timer: Timer?
 
     func start() {
-        let t = Timer(timeInterval: 30 * 60, repeats: true) { [weak self] _ in self?.fetch() }
+        let t = Timer(timeInterval: 15 * 60, repeats: true) { [weak self] _ in self?.fetch() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
         fetch()
@@ -413,7 +418,10 @@ final class WeatherService {
         guard let lat, let lon, var c = URLComponents(string: "https://api.open-meteo.com/v1/forecast") else { return }
         c.queryItems = [URLQueryItem(name: "latitude", value: String(format: "%.2f", lat)),
                         URLQueryItem(name: "longitude", value: String(format: "%.2f", lon)),
-                        URLQueryItem(name: "current", value: "temperature_2m,weather_code,precipitation,wind_speed_10m,wind_direction_10m")]
+                        URLQueryItem(name: "current", value: "temperature_2m,weather_code,precipitation,wind_speed_10m,wind_direction_10m"),
+                        URLQueryItem(name: "hourly", value: "precipitation,weather_code"),
+                        URLQueryItem(name: "past_hours", value: "1"), URLQueryItem(name: "forecast_hours", value: "1"),
+                        URLQueryItem(name: "models", value: "best_match,ecmwf_ifs025")]
         guard let url = c.url else { return }
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let data, let w = WeatherService.parse(data) else { return }
@@ -427,9 +435,34 @@ final class WeatherService {
               let code = (cur["weather_code"] as? NSNumber)?.intValue else { return nil }
         let temp = (cur["temperature_2m"] as? NSNumber)?.doubleValue ?? 15
         let num = { (k: String) in (cur[k] as? NSNumber)?.doubleValue }
-        return WeatherNow(sky: sky(code), temp: temp, at: at,
+        var now = sky(code)
+        var precip = num("precipitation") ?? 0
+        // '지금'이 맑음·흐림이어도 지난 1시간~이번 시간에 어느 모델이든 비·눈이 왔으면 내리는 중으로 본다
+        if now == .clear || now == .cloudy, let wet = recentPrecip(json["hourly"] as? [String: Any]) {
+            now = wet.code.map(sky) ?? .cloudy
+            if now == .clear || now == .cloudy { now = temp <= 1 ? .snow : .rain }   // 코드가 없거나 맑음·흐림이면 기온으로
+            precip = max(precip, wet.mm)
+        }
+        return WeatherNow(sky: now, temp: temp, at: at,
                           wind: num("wind_speed_10m") ?? 0, windFrom: num("wind_direction_10m") ?? 270,
-                          precip: num("precipitation") ?? 0)
+                          precip: precip)
+    }
+
+    static let wetThreshold = 0.1   // mm/h. 이보다 적으면 비로 치지 않는다
+
+    /// hourly 의 모델별 precipitation(_모델) 에서 가장 많이 온 칸 (wetThreshold 이상만). 같은 칸의 날씨 코드도 준다
+    static func recentPrecip(_ hourly: [String: Any]?) -> (mm: Double, code: Int?)? {
+        guard let hourly else { return nil }
+        var best: (mm: Double, code: Int?)?
+        for (key, value) in hourly where key.hasPrefix("precipitation") {
+            guard let list = value as? [Any] else { continue }
+            let codes = hourly[key.replacingOccurrences(of: "precipitation", with: "weather_code")] as? [Any]
+            for (i, v) in list.enumerated() {
+                guard let mm = (v as? NSNumber)?.doubleValue, mm >= wetThreshold, mm > (best?.mm ?? 0) else { continue }
+                best = (mm, (codes?[safe: i] as? NSNumber)?.intValue)
+            }
+        }
+        return best
     }
 
     /// WMO 날씨 코드 → 하늘
