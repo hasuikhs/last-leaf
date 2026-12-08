@@ -1,10 +1,11 @@
 #!/bin/zsh
-# 마지막잎새를 ~/Applications 에 설치하고 로그인 시 자동 실행되도록 LaunchAgent 를 등록한다.
+# LastLeaf 를 ~/Applications 에 설치하고 로그인 시 자동 실행되도록 LaunchAgent 를 등록한다.
 set -e
 cd "$(dirname "$0")"
 
 LABEL=local.desktoppet.lastleaf
-DEST="$HOME/Applications/마지막잎새.app"
+DEST="$HOME/Applications/LastLeaf.app"
+OLD_DEST="$HOME/Applications/마지막잎새.app"   # 예전 이름
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 zsh ./build.sh   # ZIP 으로 받아 실행 권한이 빠져 있어도 되게
@@ -23,13 +24,13 @@ if [[ -f "$HOME/Library/LaunchAgents/$OLD_LABEL.plist" || -d "$HOME/Applications
   echo "예전 Mongle 설치를 정리하고 상태를 옮겼어요"
 fi
 
-# 실행 중인 마지막잎새 정리
+# 실행 중인 LastLeaf 정리
 launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
 pkill -x LastLeaf 2>/dev/null || true
 
 mkdir -p "$HOME/Applications" "$HOME/Library/LaunchAgents"
-rm -rf "$DEST"
-cp -R "build/마지막잎새.app" "$DEST"
+rm -rf "$DEST" "$OLD_DEST"
+cp -R "build/LastLeaf.app" "$DEST"
 
 cat > "$PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

@@ -5,7 +5,7 @@ set -e
 cd "$(dirname "$0")"
 
 UNIVERSAL=1 zsh ./build.sh
-APP="build/마지막잎새.app"
+APP="build/LastLeaf.app"
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")
 DMG="build/LastLeaf-$VERSION.dmg"
 
@@ -14,10 +14,10 @@ trap 'rm -rf "$STAGE"' EXIT
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 cat > "$STAGE/처음 열 때 읽어 주세요.txt" <<'TXT'
-🌿 마지막잎새 설치
+🌿 LastLeaf 설치
 
-1. 마지막잎새 아이콘을 옆의 Applications(응용 프로그램) 폴더로 끌어다 놓아요.
-2. 응용 프로그램 폴더에서 마지막잎새를 열어요.
+1. LastLeaf 아이콘을 옆의 Applications(응용 프로그램) 폴더로 끌어다 놓아요.
+2. 응용 프로그램 폴더에서 LastLeaf를 열어요.
 
 "확인되지 않은 개발자" 또는 "열 수 없습니다" 창이 뜨면
   → 완료(또는 취소)를 누르고
@@ -26,7 +26,7 @@ cat > "$STAGE/처음 열 때 읽어 주세요.txt" <<'TXT'
 
 "그래도 열기"가 안 보이거나 "손상되었기 때문에 열 수 없습니다"가 뜨면
   → 터미널에 아래 줄을 붙여 넣고 다시 열어요.
-     xattr -dr com.apple.quarantine /Applications/마지막잎새.app
+     xattr -dr com.apple.quarantine /Applications/LastLeaf.app
   → 또는 터미널에 아래 한 줄로 설치해도 돼요 (이 창 없이 바로 설치돼요).
      curl -fsSL https://raw.githubusercontent.com/hasuikhs/last-leaf/main/get.sh | zsh
 
@@ -35,5 +35,5 @@ Mac을 켤 때마다 같이 켜지고, 🌿 › ⚙️ 설정 › 로그인할 �
 TXT
 
 rm -f "$DMG"
-hdiutil create -volname "마지막잎새" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" >/dev/null 2>&1
+hdiutil create -volname "LastLeaf" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$DMG" >/dev/null 2>&1
 echo "패키지 완료: $(pwd)/$DMG ($(du -h "$DMG" | cut -f1 | xargs))"
