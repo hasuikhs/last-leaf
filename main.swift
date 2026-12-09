@@ -55,6 +55,8 @@ enum Lines {
     static let wake = ["잘 잤다~", "으음… 깼어", "하암~"]
     static let grabbed = ["으앗!", "흙 쏟아져요!", "높다!"]
     static let landed = ["휴…", "착지 성공!", "어질어질"]
+    static let birthday = ["🎂 생일 축하해요!", "🎉 오늘의 주인공!", "🎁 선물은… 저예요!", "🥳 태어나 줘서 고마워요"]
+    static let payday = ["💰 월급 들어왔어요!", "🪙 오늘은 부자예요!", "🍗 퇴근하고 맛있는 거 먹어요!", "💸 스쳐 지나가기 전에 맛있는 거!"]
 }
 
 enum PetState { case idle, walking, sleeping, airborne, dragging, drinking, happy }
@@ -99,6 +101,7 @@ struct Look: Codable {
     var equipped: Set<String> = []
     var bestStreak = 0              // 지금까지 가장 길게 이어 간 연속 물 주기
     var birthday: String?           // "MM-dd"
+    var payday: Int?                // 월급날 (1~31, 0이면 말일). 주말이면 앞 금요일로 당긴다
     var city: String?
     var lat: Double?
     var lon: Double?
@@ -150,6 +153,7 @@ struct Look: Codable {
         equipped = try c.decodeIfPresent(Set<String>.self, forKey: .equipped) ?? []
         bestStreak = try c.decodeIfPresent(Int.self, forKey: .bestStreak) ?? 0
         birthday = try c.decodeIfPresent(String.self, forKey: .birthday)
+        payday = (try? c.decodeIfPresent(Int.self, forKey: .payday)).flatMap { $0 }.flatMap { (0...31).contains($0) ? $0 : nil }
         city = try c.decodeIfPresent(String.self, forKey: .city)
         lat = try c.decodeIfPresent(Double.self, forKey: .lat)
         lon = try c.decodeIfPresent(Double.self, forKey: .lon)
@@ -178,6 +182,41 @@ struct Look: Codable {
         calendarsOff = (try? c.decodeIfPresent(Set<String>.self, forKey: .calendarsOff)).flatMap { $0 } ?? []
         offWork = try c.decodeIfPresent(Int.self, forKey: .offWork).flatMap { (0..<1440).contains($0) ? $0 : nil } ?? Config.offWorkDefault
     }
+
+    // MARK: 월급날
+
+    /// 그달의 월급 받는 날: 정한 날(그달에 없으면 말일)이 주말이면 앞 금요일로 당긴다
+    static func payDate(year: Int, month: Int, payday: Int, cal: Calendar = .current) -> Date? {
+        guard let first = cal.date(from: DateComponents(year: year, month: month, day: 1)),
+              let days = cal.range(of: .day, in: .month, for: first)?.count else { return nil }
+        let day = payday == 0 ? days : min(payday, days)
+        guard var d = cal.date(from: DateComponents(year: year, month: month, day: day)) else { return nil }
+        while cal.isDateInWeekend(d) { d = cal.date(byAdding: .day, value: -1, to: d) ?? d }
+        return d
+    }
+
+    /// 오늘이거나 오늘 뒤로 가장 가까운 월급 받는 날 (월급날을 안 정했으면 nil).
+    /// 월초 월급날은 주말이면 지난달 말 금요일로 당겨져 다음 달 것도 이미 지났을 수 있으니 다다음 달 것까지 본다
+    func nextPayDate(from now: Date, cal: Calendar = .current) -> Date? {
+        guard let payday else { return nil }
+        let today = cal.startOfDay(for: now)
+        for ahead in 0...2 {
+            guard let m = cal.date(byAdding: .month, value: ahead, to: today) else { continue }
+            let c = cal.dateComponents([.year, .month], from: m)
+            if let d = Look.payDate(year: c.year!, month: c.month!, payday: payday, cal: cal), d >= today { return d }
+        }
+        return nil
+    }
+
+    /// 월급 받는 날까지 남은 날 (오늘이면 0)
+    func daysToPayday(from now: Date, cal: Calendar = .current) -> Int? {
+        // 두 날 모두 정오로 맞춰 센다 (자정에 서머타임이 시작되는 곳에서 그날 0시가 없어도 하루가 빠지지 않게)
+        let noon = { (x: Date) in cal.date(bySettingHour: 12, minute: 0, second: 0, of: x) ?? x }
+        guard let d = nextPayDate(from: now, cal: cal) else { return nil }
+        return cal.dateComponents([.day], from: noon(now), to: noon(d)).day
+    }
+
+    func isPayday(_ now: Date, cal: Calendar = .current) -> Bool { daysToPayday(from: now, cal: cal) == 0 }
 
     // MARK: 휴가
 
@@ -300,7 +339,7 @@ struct PlantSeason: Equatable {
 }
 enum DayPart { case morning, day, evening, night }
 enum Sky { case clear, cloudy, rain, snow }   // 비·눈은 세기 없이 한 가지 모습 (뇌우는 비로 본다)
-enum Holiday { case christmas, seollal, birthday }
+enum Holiday { case christmas, seollal, birthday, payday }
 
 struct WeatherNow {
     var sky: Sky
@@ -314,16 +353,19 @@ struct Scene: Equatable {
     var part: DayPart = .day
     var sky: Sky?
     var hot = false
+    var cold = false            // 날씨로 안 영하이거나 눈 오는 날 (덜덜)
     var snowCover = false       // 테두리에 눈이 쌓여 있는지
     var holiday: Holiday?
     var duskProgress: CGFloat = 0   // 해 질 녘이 얼마나 지났는지 (0~1, 해가 그만큼 가라앉는다)
 
     var rainy: Bool { sky == .rain }
+    /// 생일·명절 같은 기념일 (월급날은 따로 챙긴다: 장미·카네이션은 기념일 꽃)
+    var celebrating: Bool { holiday != nil && holiday != .payday }
     /// 해가 보이는 하늘 (날씨를 모르면 맑다고 본다): 별·노을·햇살은 이때만
     var sunny: Bool { sky == nil || sky == .clear }
 
 
-    static func at(_ now: Date, weather: WeatherNow?, birthday: String?) -> Scene {
+    static func at(_ now: Date, weather: WeatherNow?, birthday: String?, payday: Bool = false) -> Scene {
         let cal = Calendar.current
         let month = cal.component(.month, from: now), day = cal.component(.day, from: now)
         let hour = cal.component(.hour, from: now)
@@ -348,6 +390,7 @@ struct Scene: Equatable {
         if let w = weather, now.timeIntervalSince(w.at) < 3 * 3600 {
             s.sky = w.sky
             s.hot = w.temp >= 28
+            s.cold = w.temp <= 0 || w.sky == .snow
             // 눈이 오거나, 겨울에 비 없이 3도 이하로 추우면 쌓여 있다 (비가 오거나 포근하면 녹는다)
             s.snowCover = w.sky == .snow || (s.season == .winter && !s.rainy && w.temp <= 3)
         } else {
@@ -360,6 +403,8 @@ struct Scene: Equatable {
             s.holiday = .seollal
         } else if let b = birthday, b == String(format: "%02d-%02d", month, day) {
             s.holiday = .birthday
+        } else if payday {
+            s.holiday = .payday
         }
         return s
     }
@@ -560,7 +605,7 @@ struct SavedState {
         static let lastWaterDay = "leaf.lastWaterDay", neglect = "leaf.neglect", sun = "leaf.sun"
         static let stretchOn = "leaf.stretchOn", waterOn = "leaf.waterOn", lastGreetDay = "leaf.lastGreetDay"
         static let chimeOn = "leaf.chimeOn"
-        static let growth = "leaf.growth", garden = "leaf.garden", unlocked = "leaf.unlocked", freePick = "leaf.freePick"
+        static let growth = "leaf.growth", garden = "leaf.garden"
         static let kept = "leaf.kept"
     }
 
@@ -571,18 +616,6 @@ struct SavedState {
         // 없어진 종의 화분은 버린다 (이름과 속 종이 어긋난 칸)
         return g.filter { $0.key == $0.value.species.rawValue }
     }
-
-    static func loadUnlocked() -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: Key.unlocked) ?? [])
-    }
-
-    static func saveUnlocked(_ unlocked: Set<String>) {
-        UserDefaults.standard.set(unlocked.sorted(), forKey: Key.unlocked)
-    }
-
-    /// 처음 한 번은 씨앗 없이 아무 식물이나 열 수 있다 (기록이 없으면 아직 안 쓴 것)
-    static func loadFreePick() -> Bool { UserDefaults.standard.object(forKey: Key.freePick) as? Bool ?? true }
-    static func saveFreePick(_ v: Bool) { UserDefaults.standard.set(v, forKey: Key.freePick) }
 
     static func saveGarden(_ garden: [String: Growth]) {
         if let data = try? JSONEncoder().encode(garden) { UserDefaults.standard.set(data, forKey: Key.garden) }
@@ -643,7 +676,7 @@ struct SavedState {
 
 // MARK: - 키우기
 
-/// 키울 수 있는 식물. 종류마다 목마른 속도, 꽃·열매가 열리는 때, 좋아하는 날씨가 다르다
+/// 키울 수 있는 식물. 종류마다 목마른 속도, 꽃 피는 때, 열매 수, 좋아하는 날씨가 다르다
 enum Species: String, CaseIterable, Codable {
     case sprout, cactus, sunflower, cherry
 
@@ -694,18 +727,10 @@ enum Species: String, CaseIterable, Codable {
     /// 꽃이 피는 연속 물 주기
     var bloomStreak: Int {
         switch self {
-        case .sprout: return 10     // 진화한 새싹의 열매 시기에만 쓴다 (꽃봉오리는 sproutGrow)
+        case .sprout: return 10     // 진화한 꽃이 시들었다가 다시 필 때만 (꽃봉오리는 sproutGrow, 진화하면 바로 핀다)
         case .cactus: return 14
         case .sunflower: return 8
         case .cherry: return 10
-        }
-    }
-    /// 열매가 열리기 시작하는 연속 물 주기
-    var fruitStreak: Int {
-        switch self {
-        case .sprout, .sunflower: return 14
-        case .cactus: return 20
-        case .cherry: return 15
         }
     }
     var maxFruit: Int {
@@ -719,19 +744,13 @@ enum Species: String, CaseIterable, Codable {
     var isBonsai: Bool { self == .cherry }
     var fruitName: String {
         switch self {
-        case .sprout: return "씨앗 꼬투리"
+        case .sprout: return "꼬투리"
         case .cactus: return "선인장 열매"
         case .sunflower: return "해바라기씨"
         case .cherry: return "버찌"
         }
     }
     var likesRain: Bool { self != .cactus }
-    /// 처음부터 키울 수 있는 식물. 나머지는 씨앗 하나로 연다
-    var startsOpen: Bool { self == .sprout || self == .cactus || self == .sunflower }
-    /// 열려 있는지: 처음부터 열렸거나, 씨앗으로 열었거나, 이미 키운 적 있으면(지금 화분·정원)
-    static func isOpen(_ s: Species, unlocked: Set<String>, current: Species, garden: [String: Growth]) -> Bool {
-        s.startsOpen || unlocked.contains(s.rawValue) || s == current || garden[s.rawValue] != nil
-    }
     /// "새싹을", "해바라기를"
     var withObject: String { title + (Korean.hasBatchim(title) ? "을" : "를") }
     /// "새싹이에요", "해바라기예요"
@@ -740,7 +759,7 @@ enum Species: String, CaseIterable, Codable {
 
 // MARK: - 새싹 완성체 (도감)
 
-/// 새싹이 다 자라 꽃봉오리가 맺히면 '진화하기'로 무엇이 필지 정해진다. 도감에 이미 있는 꽃은 나오지 않는다
+/// 새싹이 다 자라 꽃봉오리가 맺히면 '진화하기'로 무엇이 필지 정해진다. 도감에 이미 있는 꽃은 나오지 않는다 (다 모으면 모든 꽃이 다시 나온다)
 enum Bloom: String, CaseIterable, Codable {
     case daisy, tulip, cosmos, clover, dandelion, pansy
     case forsythia, azalea, mossRose, babysBreath
@@ -776,7 +795,7 @@ enum Bloom: String, CaseIterable, Codable {
         }
     }
 
-    /// 뽑기로 나오는 꽃 (도감 n/30)
+    /// 뽑기로 나오는 꽃 (도감 n/31)
     static let normal = allCases.filter { $0.rarity != .hidden }
     /// 조건으로만 피는 히든 꽃
     static let hiddenCases = allCases.filter { $0.rarity == .hidden }
@@ -892,7 +911,7 @@ enum Bloom: String, CaseIterable, Codable {
         case .bud: return "진화를 미루고 사흘 지켜보면 도감에 들어와요. 반짝이는 봉오리 그대로"
         case .poinsettia: return "12월에 진화하면 피어요"
         case .ivy: return "벽돌담에 남은 마지막 잎새. 비바람에 흔들려도 떨어지지 않아요"
-        case .golden: return "도감 30종을 다 모으면 피어요"
+        case .golden: return "도감 \(Bloom.normal.count)종을 다 모으면 피어요"
         }
     }
     /// 아직 못 만난 꽃의 힌트 (진화하는 때가 맞으면 잘 나오는 꽃은 그 때를 알려 준다. 히든은 수수께끼)
@@ -923,7 +942,7 @@ enum Bloom: String, CaseIterable, Codable {
         case .lotus: return "비 오는 날 진화하면 만날지도"
         case .peony: return "5월에 진화하면 만날지도"
         case .carnation: return "생일·기념일에 진화하면 만날지도"
-        case .bleedingHeart: return "주머니가 줄줄이 매달린 꽃"
+        case .bleedingHeart: return "월급날에 진화하면 만날지도"
         case .trumpetCreeper: return "여름에 진화하면 만날지도"
         case .luckyClover: return "행운을 찾으면 만날지도"
         case .eveningPrimrose: return "밤에 진화하면 만날지도"
@@ -942,8 +961,8 @@ enum Bloom: String, CaseIterable, Codable {
         case .dandelion: return "민들레 홀씨"
         case .rose: return "장미 열매"
         case .lotus: return "연밥"
-        case .golden: return "황금 씨앗"
-        default: return "씨앗 꼬투리"
+        case .golden: return "황금 열매"
+        default: return "꼬투리"
         }
     }
     var maxFruit: Int { self == .strawberry ? 3 : self == .bud ? 0 : 1 }
@@ -976,7 +995,8 @@ enum Bloom: String, CaseIterable, Codable {
         case .cosmos, .chrysanthemum: return sc.season == .autumn
         case .forsythia, .azalea: return sc.season == .spring
         case .mossRose, .balsam, .trumpetCreeper: return sc.season == .summer
-        case .rose, .carnation: return sc.holiday != nil
+        case .rose, .carnation: return sc.celebrating
+        case .bleedingHeart: return sc.holiday == .payday   // 금낭화: 비단 주머니가 줄줄이
         case .peony: return cal.component(.month, from: now) == 5
         case .forgetMeNot: return cal.component(.weekday, from: now) == 2   // 월요일
         case .lavender: return focusJustDone
@@ -1018,7 +1038,7 @@ enum Dex {
     static func load() -> [String: String] {
         UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
     }
-    /// "12/30 · 히든 1/5"
+    /// "12/31 · 히든 1/5"
     static func countLine(_ found: [String: String]) -> String {
         let n = Bloom.normal.filter { found[$0.rawValue] != nil }.count
         let h = Bloom.hiddenCases.filter { found[$0.rawValue] != nil }.count
@@ -1051,11 +1071,11 @@ struct Growth: Codable {
     var neglect: TimeInterval = 0
     var sun = 0                 // 집중을 마치고 받은 햇빛 (4번마다 자란다)
     var fruit = 0               // 달린 열매 수 (클릭하면 딴다)
-    var seeds = 0               // 딴 열매에서 받은 씨앗
-    var harvests = 0
+    var harvests = 0            // 지금까지 딴 열매
+    var fruitDays = 0           // 꽃이 핀 뒤 물 준 날 (사흘 차면 열매가 하나 열린다)
     var soggy: Double = 0       // 과습 (0~1). 하루쯤 지나면 마른다
     var born: String?           // 심은 날
-    var generation = 1          // 씨앗으로 이어 심은 세대
+    var generation = 1          // 새로 심은 횟수 + 1 (몇 대째인지 보여 준다)
     var waterDay: String?       // 손으로 물 준 횟수를 세는 날
     var waterCount = 0
     var springYear = 0          // 봄 새순을 본 해
@@ -1119,11 +1139,11 @@ struct Growth: Codable {
         neglect = try c.decodeIfPresent(TimeInterval.self, forKey: .neglect) ?? 0
         sun = try c.decodeIfPresent(Int.self, forKey: .sun) ?? 0
         fruit = try c.decodeIfPresent(Int.self, forKey: .fruit) ?? 0
-        seeds = try c.decodeIfPresent(Int.self, forKey: .seeds) ?? 0
         harvests = try c.decodeIfPresent(Int.self, forKey: .harvests) ?? 0
         soggy = try c.decodeIfPresent(Double.self, forKey: .soggy) ?? 0
         born = try c.decodeIfPresent(String.self, forKey: .born)
         generation = try c.decodeIfPresent(Int.self, forKey: .generation) ?? 1
+        fruitDays = try c.decodeIfPresent(Int.self, forKey: .fruitDays) ?? 0
         waterDay = try c.decodeIfPresent(String.self, forKey: .waterDay)
         waterCount = try c.decodeIfPresent(Int.self, forKey: .waterCount) ?? 0
         springYear = try c.decodeIfPresent(Int.self, forKey: .springYear) ?? 0
@@ -1138,7 +1158,7 @@ struct Growth: Codable {
         survived = try c.decodeIfPresent(Bool.self, forKey: .survived) ?? false
         sunBoostDay = try c.decodeIfPresent(String.self, forKey: .sunBoostDay)
         if let raw = try? c.decodeIfPresent(String.self, forKey: .species), Species(rawValue: raw) == nil {
-            // 없어진 종(방울토마토·소나무 분재 등)이던 화분은 새 새싹으로 다시 시작한다. 씨앗·이름·화분·연속 기록은 그대로
+            // 없어진 종(방울토마토·소나무 분재 등)이던 화분은 새 새싹으로 다시 시작한다. 이름·화분·연속 기록은 그대로
             leaves = 3; flower = false; fruit = 0; sun = 0; harvests = 0; soggy = 0
             bloomKind = nil; budDay = nil; budSince = nil; budDays = 0; survived = false; sunBoostDay = nil; lockedSeason = nil
         }
@@ -1163,6 +1183,7 @@ struct Growth: Codable {
         if (3...5).contains(month), springYear < year {
             springYear = year
             if leaves < 5 { leaves += 1 }
+            if ripen() { return .fruited }   // 봄 첫날도 열매 날로 센다
             return .spring
         }
         let winter = month == 12 || month == 1 || month == 2
@@ -1176,23 +1197,33 @@ struct Growth: Codable {
         return change
     }
 
-    /// 대를 이은 만큼 받는 성장 혜택 (2대째 1 … 5대째부터 4)
-    var boost: Int { min(4, max(0, generation - 1)) }
-    /// 새 잎이 나는 연속 물 주기 간격: 보통 3일(겨울 5일), 대를 이을수록 짧아진다 (최소 2일)
-    func leafEvery(winter: Bool) -> Int { max(2, (winter ? 5 : 3) - (boost + 1) / 2) }
-    /// 꽃이 피는 연속 물 주기: 대마다 이틀씩 앞당겨진다 (최소 3일)
-    var bloomAt: Int { max(3, species.bloomStreak - boost * 2) }
-    /// 열매가 열리기 시작하는 연속 물 주기: 대마다 이틀씩 앞당겨진다 (꽃보다는 뒤)
-    var fruitAt: Int { max(bloomAt + 1, species.fruitStreak - boost * 2) }
+    /// 새 잎이 나는 연속 물 주기 간격: 보통 3일, 겨울 5일
+    func leafEvery(winter: Bool) -> Int { winter ? 5 : 3 }
+    /// 꽃이 피는 연속 물 주기
+    var bloomAt: Int { species.bloomStreak }
+    /// 꽃이 핀 뒤 물을 이만큼 준 날마다 열매가 하나 열린다 (모든 식물 같다)
+    static let fruitEvery = 3
 
     private mutating func grow(winter: Bool) -> Change? {
         if soggy >= 1 { return nil }                                       // 과습: 뿌리가 숨 막혀 자라지 않는다
         if leaves < 3 { leaves += 1; return .newLeaf }                     // 진 잎은 물 준 날마다 하나씩 회복
         if streak % leafEvery(winter: winter) == 0, leaves < 5 { leaves += 1; return .newLeaf }   // 사흘(겨울엔 닷새) 연속마다 새 잎
-        if leaves >= species.bloomLeaves, streak >= bloomAt, !flower { flower = true; return .bloomed }
-        if flower, !isBud, streak >= fruitAt, fruit < maxFruit, streak % 2 == 0 { fruit += 1; return .fruited }   // 새싹은 진화한 뒤에 열린다
+        if leaves >= species.bloomLeaves, streak >= bloomAt, !flower { flower = true; fruitDays = 0; return .bloomed }
+        if ripen() { return .fruited }
         return nil
     }
+
+    /// 꽃이 핀 뒤 물 준 날을 센다. 사흘 차면 열매 하나 (새싹은 진화한 뒤에 열린다)
+    private mutating func ripen() -> Bool {
+        guard flower, !isBud, soggy < 1, fruit < maxFruit else { return false }
+        fruitDays += 1
+        guard fruitDays >= Growth.fruitEvery else { return false }
+        fruitDays = 0; fruit += 1
+        return true
+    }
+
+    /// 새로 심을 수 있나: 새싹은 진화한 뒤, 다른 식물은 언제든
+    var canReplant: Bool { species != .sprout || bloom != nil }
 
     /// 새싹: 물 준 날로 자란다. 2·4일째 새 잎, 5일째 꽃봉오리 → 진화.
     /// 물 준 날은 거르거나 주가 바뀌어도 이어 센다. 부지런히 주면 그만큼 도감이 빨리 찬다
@@ -1253,23 +1284,21 @@ struct Growth: Codable {
         return CGFloat(shape * min(1, days / 7))
     }
 
-    /// 열매를 모두 딴다. 열매마다 씨앗 하나
+    /// 열매를 모두 딴다
     mutating func harvest() -> Int {
         let n = fruit
         fruit = 0
-        seeds += n
         harvests += n
+        if n > 0 { fruitDays = 0 }   // 딴 날부터 다시 사흘
         return n
     }
 
-    /// 씨앗을 심어 다음 세대를 시작한다 (같은 종류, 같은 화분에서 새로)
-    func sowed(today: String) -> Growth? {
-        guard seeds > 0 else { return nil }
+    /// 같은 화분에 처음부터 새로 심는다 (같은 종류). 달린 열매는 따서 센다
+    func replanted(today: String) -> Growth {
         var next = Growth(species: species, born: today)
         next.generation = generation + 1
-        next.seeds = seeds - 1
-        next.harvests = harvests
-        next.name = name        // 이름과 고정한 모습은 다음 세대가 물려받는다
+        next.harvests = harvests + fruit
+        next.name = name        // 이름·고정한 모습·화분은 다음 대가 물려받는다
         next.lockedSeason = lockedSeason
         next.potDesign = potDesign
         return next
@@ -1281,7 +1310,7 @@ struct Growth: Codable {
         guard neglect >= Config.neglectPerLeaf else { return nil }
         neglect = 0
         if fruit > 0 { fruit -= 1; return .lostFruit }
-        if flower { flower = false; budSince = nil; return .lostFlower }
+        if flower { flower = false; budSince = nil; fruitDays = 0; return .lostFlower }
         guard leaves > 1 else { return nil }
         leaves -= 1
         if leaves == 1, species == .sprout, bloom == nil { survived = true }
@@ -1453,7 +1482,9 @@ struct Particle {
 
     /// 글자 대신 떨어지는 방향을 따라 짧은 선으로 그리는 빗줄기
     static let rainStreak = "rain"
-    /// 움직인 길이만큼 꼬리를 늘려 그리는 파티클: 빨라도 초당 30번이면 충분하다
+    /// 글자 대신 금빛 원판으로 그리는 동전 (빙글빙글 돌며 튄다)
+    static let coin = "coin"
+    /// 움직인 길이만큼 꼬리를 늘려 그리는 파티클: 빨라도 초당 20번이면 충분하다 (blurTime)
     static let tailed: Set<String> = [rainStreak]
     /// 날씨·계절 파티클: 잎새 뒤 배경에 그리고, 창 가장자리에서는 스르르 흐려진다 (창 네모가 보이지 않게)
     static let weather: Set<String> = tailed.union(["❄", "🌸"])
@@ -1577,6 +1608,15 @@ final class Pet: NSObject {
     var overtime: Int?               // 야근 중이면 퇴근 시각에서 지난 분 (퇴근 30분 뒤부터, 화면 앞에 있을 때만)
     var overtimeDay: String?         // 야근 첫 인사를 한 날
     var overtimeHourSaid = 0         // 야근 몇 시간째까지 말했는지
+    var paydayEve = false            // 내일이 월급 받는 날 (살짝 지친 얼굴)
+    var dizzyTime: CGFloat = 0       // 세게 떨어진 뒤 어질어질한 동안
+    var cheer: Eyes?                 // 쓰다듬어 준 뒤 잠깐 짓는 얼굴 (하트 눈·윙크·눈웃음)
+    var cheerTime: CGFloat = 0
+    var quirk: Quirk?                // 지금 짓고 있는 혼잣 표정
+    var quirkLeft: CGFloat = 0
+    var quirkCooldown: CGFloat = .random(in: 20...45)
+    /// 쏘아 올릴 폭죽: left 초 뒤 top 에서 터진다 (마지막 rocketTime 초 동안 불꽃이 올라간다)
+    var fireworks: [(left: CGFloat, launched: Bool, x: CGFloat, top: CGFloat, hue: CGFloat)] = []
     var vacation = false             // 오늘이 휴가인지 (updateScene에서 매초 갱신)
     var restDay = false              // 오늘이 쉬는 날(휴가·주말)인지
     /// 회사 알림을 쉬는지: 쉬는 날이거나 출근 모드를 껐을 때 (목마름·연속 기록은 restDay 만 본다)
@@ -1604,11 +1644,9 @@ final class Pet: NSObject {
     // 마지막 잎새 되살아나기: revive 가 1 → 0 으로 줄며 마른 모습이 천천히 초록으로 돌아온다
     var revive: CGFloat = 0
     var reviveWilt: CGFloat = 0           // 되살아나기 직전의 마른 정도
-    var garden = SavedState.loadGarden()
+    var garden = SavedState.loadGarden()          // 지금 키우지 않는 식물들 (종류별 기록)
     var kept = SavedState.loadKept()              // 도감 꽃을 꺼내 둔 동안 쉬고 있는 원래 식물 (nil 이면 꺼내 둔 꽃 없음)
-    var unlocked = SavedState.loadUnlocked()      // 씨앗으로 연 식물
-    var freePick = SavedState.loadFreePick()      // 씨앗 없이 식물을 열 수 있는 첫 한 번이 남았는지
-    var plantTop = Config.plantHeight     // 식물 꼭대기 높이 (말풍선을 그 위에 띄운다)   // 지금 키우지 않는 식물들
+    var plantTop = Config.plantHeight     // 식물 꼭대기 높이 (말풍선을 그 위에 띄운다)
     var lastTickWall: Date?               // 마지막 tick 의 시계 (잠자기 사이 흐른 시간을 재려고)
     var feedThirsty = true                // 물을 줄 때 목말랐는지 (과습 판단)
     var reviveLeaves: Int?                // 연출 중에는 잎 수를 그대로 보여 준다
@@ -1663,6 +1701,14 @@ final class Pet: NSObject {
     var bubbleRect: CGRect?   // 마지막으로 그린 말풍선 자리 (뷰 좌표)
     var backFade: CGFloat = 0     // 마우스가 잎새 창의 빈 자리에 있어 배경 장식(구름·별·노을·햇빛·파티클)이 흐려진 정도
     var backFadeOpen = false
+    /// 사용자가 잡고 있거나 던져 날아가는 중이라 배경 장식(비·눈·꽃잎·구름·별·노을)을 걷어 둔 정도 (0 ~ 1).
+    /// 배경은 창 좌표라 창째 움직이면 날씨가 화분에 붙어 다니는 것처럼 보인다. 스스로 폴짝 뛸 때는 그대로 둔다
+    var heldFade: CGFloat = 0
+    var thrown = false   // 사용자가 던지거나 옮겨서 날아가는 중 (공중이 아니게 되면 곧바로 풀린다)
+    /// 지난 프레임에 15·20번이면 끊겨 보이는 장식(흩날리는 벚꽃잎, 꽃봉오리 둘레 반짝이, 능소화 떨어짐, 라벤더 향,
+    /// 담쟁이 떨어지는 잎과 비·눈 오는 날 세찬 흔들림, 황금꽃 반짝임, 생일 촛불, 어질어질 도는 눈)을 그렸는지.
+    /// 식물·생일 케이크·얼굴을 그리는 곳에서 켠다. 켜져 있으면 30번으로 그린다
+    var drawnMotion = false
     var bubbleFade: CGFloat = 0   // 마우스가 말풍선 위에 있어 흐려진 정도 (0 ~ 1). 말풍선은 마우스를 뒤 창에 넘긴다
     var dodgeSide: CGFloat = 1   // 피하는 쪽 (+1 오른쪽, -1 왼쪽): 마우스 반대쪽
     var dodgeLastSaid: Date?     // 같은 말을 너무 자주 하지 않게
@@ -1696,7 +1742,7 @@ final class Pet: NSObject {
             say("안녕! 나는 잎새야")
         }
         look.bestStreak = max(look.bestStreak, growth.streak)
-        scene = Scene.at(clock(), weather: nil, birthday: look.birthday)
+        scene = Scene.at(clock(), weather: nil, birthday: look.birthday, payday: look.isPayday(clock()))
         if let home = homeScreen, !home.frame.contains(petCenter) { move(to: home, frac: look.screenFrac) }
         window.setFrameOrigin(origin)
         window.orderFrontRegardless()
@@ -1707,11 +1753,23 @@ final class Pet: NSObject {
         startFrames(Pet.fastFrame)
     }
 
-    // MARK: 프레임 속도: 움직일 때는 초당 60번, 가만히 있으면 30번, 가려지면 쉰다
+    // MARK: 프레임 속도: 움직일 때는 초당 60번, 가만히 있으면 30번, 비·눈만 내리면 20번, 숨만 쉬면 15번, 가려지면 쉰다
 
     static let fastFrame: CGFloat = 1.0 / 60   // 움직이는 중: 끊겨 보이지 않게
-    static let calmFrame: CGFloat = 1.0 / 30   // 가만히 있거나 자는 중 (숨쉬기·눈 깜빡임·느린 눈송이만)
+    static let calmFrame: CGFloat = 1.0 / 30   // 가만히 있거나 자는데 15·20번이면 끊겨 보일 때 (isStill 이 아니거나 빠른 파티클)
+    /// 숨쉬기·잎 흔들림·느린 반짝임만 있을 때. 잎 끝이 한 프레임에 0.3pt 안팎만 움직여 15번이어도 끊겨 보이지 않는다.
+    /// 그리는 데 드는 CPU 는 거의 프레임 수에 비례한다
+    static let quietFrame: CGFloat = 1.0 / 15
+    /// 비·눈 오는 날 가만히 있을 때. 빗줄기는 그만큼 꼬리를 늘려 이어 그리고(blurTime), 눈송이는 초당 28pt 이하라
+    /// 한 프레임에 1.5pt 안쪽으로 움직인다
+    static let weatherFrame: CGFloat = 1.0 / 20
     static let offFrame: CGFloat = 0.5         // 숨겼거나 다른 창에 완전히 가려짐: 시간만 흐르게
+    /// 15번에서 한 프레임에 1pt 안 넘게 움직이는 파티클 (맑은 날 반짝이 ✦ 는 6pt/s)
+    static let quietParticleSpeed: CGFloat = 12
+    /// 20번에서 한 프레임에 1.5pt 안 넘게 움직이는 파티클 (눈송이 ❄ 18~28pt/s. 꼬리 달린 빗줄기는 빼고 센다)
+    static let weatherParticleSpeed: CGFloat = 30
+    /// 조용해진 뒤 이만큼 지나야 15·20번으로 내린다 (자꾸 오르내리지 않게)
+    static let quietDelay: CFTimeInterval = 1.0
     /// 한 프레임에 2pt 넘게 움직이는 파티클(물방울·빠른 하트)은 30번이면 끊겨 보인다.
     /// 빗줄기는 꼬리를 늘려 그려서 빼고 센다 (Particle.tailed)
     static let fastParticleSpeed: CGFloat = 60
@@ -1722,6 +1780,8 @@ final class Pet: NSObject {
     var frameEvery: CGFloat = 0
     var lastFrameAt = CACurrentMediaTime()
     var fastUntil: CFTimeInterval = 0
+    var quietFrom: CFTimeInterval = 0     // 이때부터 15·20번으로 그려도 된다
+    var lastFrameMouse: CGPoint?
 
     func startFrames(_ every: CGFloat) {
         frameTimer?.invalidate()
@@ -1734,7 +1794,9 @@ final class Pet: NSObject {
 
     /// 움직임이 생기면 다음 프레임을 기다리지 않고 곧바로 빠르게
     func wakeFrames() {
-        fastUntil = max(fastUntil, CACurrentMediaTime() + Pet.fastHold)
+        let now = CACurrentMediaTime()
+        fastUntil = max(fastUntil, now + Pet.fastHold)
+        quietFrom = max(quietFrom, now + Pet.fastHold + Pet.quietDelay)
         guard frameTimer != nil, frameEvery > Pet.fastFrame else { return }
         startFrames(Pet.fastFrame)
     }
@@ -1748,26 +1810,71 @@ final class Pet: NSObject {
         if abs(next - frameEvery) > 0.0001 { startFrames(next) }
     }
 
-    /// 꼬리 달린 파티클이 초당 60번보다 한 프레임에 더 움직이는 시간 (60번이면 0, 30번이면 1/60초).
-    /// 이만큼 꼬리를 늘리면 30번으로 그려도 띄엄띄엄 끊긴 점이 아니라 이어진 줄기로 보인다
-    var blurTime: CGFloat { max(0, min(frameEvery, Pet.calmFrame) - Pet.fastFrame) }
+    /// 꼬리 달린 파티클이 초당 60번보다 한 프레임에 더 움직이는 시간 (60번이면 0, 30번이면 1/60초, 20번이면 1/30초).
+    /// 이만큼 꼬리를 늘리면 느리게 그려도 띄엄띄엄 끊긴 점이 아니라 이어진 줄기로 보인다
+    var blurTime: CGFloat { max(0, min(frameEvery, Pet.weatherFrame) - Pet.fastFrame) }
 
-    /// 지금 몇 초마다 다시 그리면 충분한지. 움직이는 게 있으면 60번, 가만히 있으면 30번
-    func frameInterval(visible: Bool) -> CGFloat {
+    /// 지금 몇 초마다 다시 그리면 충분한지. 움직이는 게 있으면 60번, 가만히 있으면 30번, 비·눈만 내리면 20번, 숨만 쉬면 15번
+    func frameInterval(visible: Bool, mouse: CGPoint = NSEvent.mouseLocation,
+                       now: CFTimeInterval = CACurrentMediaTime()) -> CGFloat {
+        // 가까이서 마우스를 따라가는 눈동자는 15번이면 툭툭 끊긴다: 쳐다보는 거리 안에서 움직이면 30번으로.
+        // 멀리 있는 마우스는 방향이 천천히 바뀌어 눈동자가 한 프레임에 0.3pt 남짓만 움직인다
+        let near = mouseOffset(eyeY: Config.eyeY, mouse: mouse).map { hypot($0.x, $0.y) < Config.lookRadius } ?? false
+        let mouseMoved = near && (lastFrameMouse.map { hypot(mouse.x - $0.x, mouse.y - $0.y) > 0.5 } ?? true)
+        lastFrameMouse = mouse
         guard visible else { return Pet.offFrame }
-        let now = CACurrentMediaTime()
-        if needsFastFrames() { fastUntil = now + Pet.fastHold }
-        return now < fastUntil ? Pet.fastFrame : Pet.calmFrame
+        if needsFastFrames(mouse: mouse) { fastUntil = now + Pet.fastHold }
+        let slow = slowFrame()
+        if now < fastUntil || mouseMoved || slow == nil { quietFrom = max(quietFrom, now + Pet.quietDelay) }
+        if now < fastUntil { return Pet.fastFrame }
+        guard now >= quietFrom, let slow else { return Pet.calmFrame }
+        return slow
+    }
+
+    /// 30번보다 느리게 그려도 되면 그 간격 (숨만 쉬면 15번, 비·눈만 내리면 20번). 아니면 nil
+    func slowFrame() -> CGFloat? {
+        if isQuiet() { return Pet.quietFrame }
+        if isWeatherCalm() { return Pet.weatherFrame }
+        return nil
+    }
+
+    /// 가만히 있거나 자면서 빠른 몸짓·장식이 없는지 (15·20번 공통).
+    /// 혼자 놀기 몸짓, CPU 바쁠 때 바들바들, 햇빛 쬐기, 진화 반짝이, 나비, 종 흔들림, 빠르게 움직이는 장식(drawnMotion: 식물 장식·생일 촛불·어질어질 눈)이
+    /// 있으면 30번으로 그린다
+    func isStill() -> Bool {
+        guard state == .idle || state == .sleeping else { return false }
+        if antic != nil || cpuBusy || sunTime > 0 || evolveTime > 0 || drawnMotion { return false }
+        if look.has(.butterfly) { return false }
+        if let at = chimedAt, clock().timeIntervalSince(at) < 6 { return false }
+        return true
+    }
+
+    /// 15번으로 그려도 되는 때: 숨쉬기·잎 흔들림·느린 반짝임만 있을 때
+    /// (눈 깜빡임은 감은 눈을 0.13초 보이는 것이라 15번이어도 두 프레임으로 보인다).
+    /// 비·눈 오는 날이거나 초당 12pt 넘는 파티클(빗줄기·눈송이·z·음표)이 있으면 아니다
+    func isQuiet() -> Bool {
+        guard isStill(), scene.sky != .rain, scene.sky != .snow else { return false }
+        let limit = pow(Pet.quietParticleSpeed / max(1, scale), 2)   // 크게 키우면 화면에서 그만큼 빨라진다
+        return !particles.contains { $0.vel.x * $0.vel.x + $0.vel.y * $0.vel.y > limit }
+    }
+
+    /// 20번으로 그려도 되는 때: 가만히 있는데 비·눈만 내릴 때. 빗줄기는 꼬리로 이어 그리니 빠르기를 따지지 않고,
+    /// 다른 파티클은 초당 30pt 이하여야 한다 (z 는 31pt/s 라 30번)
+    func isWeatherCalm() -> Bool {
+        guard isStill() else { return false }
+        let limit = pow(Pet.weatherParticleSpeed / max(1, scale), 2)   // 크게(1.25배) 키우면 빠른 눈송이는 30번으로
+        return !particles.contains { !Particle.tailed.contains($0.text) && $0.vel.x * $0.vel.x + $0.vel.y * $0.vel.y > limit }
     }
 
     /// 60번으로 그려야 하는 움직임: 동작 중, 말풍선, 마우스가 가까이 (쳐다보기·흐려지기), 튀어 오른 뒤 출렁임,
-    /// 되살아나기, 빠른 파티클. 숨쉬기·흔들림·눈 깜빡임·느린 눈송이·꽃잎·반짝임, 꼬리 달린 빗줄기는 30번으로 충분하다
+    /// 되살아나기, 잡거나 던질 때 배경 걷기·되돌리기(heldFade), 폭죽, 빠른 파티클.
+    /// 숨쉬기·흔들림·눈 깜빡임·느린 눈송이·꽃잎·반짝임, 꼬리 달린 빗줄기는 30번으로 충분하다 (더 낮출지는 slowFrame 이 본다)
     func needsFastFrames(mouse: CGPoint = NSEvent.mouseLocation) -> Bool {
         if state != .idle && state != .sleeping { return true }
         if message != nil || revive > 0 || abs(squash) > 0.005 { return true }
         // 창 위에 오면 배경·말풍선이 흐려진다: 들어오기 직전부터 빠르게 (멀리서 쳐다보는 눈동자는 30번으로 충분)
         if window.frame.insetBy(dx: -40, dy: -40).contains(mouse) { return true }
-        if dodge > 0.005 || backFade > 0 || bubbleFade > 0 { return true }
+        if dodge > 0.005 || backFade > 0 || bubbleFade > 0 || heldFade > 0 || !fireworks.isEmpty { return true }
         let limit = Pet.fastParticleSpeed * Pet.fastParticleSpeed
         return particles.contains { !Particle.tailed.contains($0.text) && $0.vel.x * $0.vel.x + $0.vel.y * $0.vel.y > limit }
     }
@@ -1822,6 +1929,7 @@ final class Pet: NSObject {
         vel = .zero
         state = .airborne
         userMoved = true
+        thrown = true
     }
 
     static func displayID(_ s: NSScreen) -> UInt32? {
@@ -1862,6 +1970,18 @@ final class Pet: NSObject {
             return
         }
         if state == .idle || state == .sleeping || state == .happy || state == .drinking { origin.y = groundY }
+    }
+
+    /// 잡고 있거나 던져서(옮겨서) 날아가는 동안: 배경 장식을 금방 걷고, 내려앉으면 천천히 다시 보인다.
+    /// 던진 뒤 날아가는 중은 thrown 으로 가린다. userMoved 는 공중에서 물 주기·화면 옮기기로 착지 없이 끝나면 남아 있어
+    /// 다음에 스스로 폴짝 뛸 때 배경이 사라지므로 쓰지 않는다 (기뻐서 폴짝 뛸 때는 걷지 않는다)
+    var isHeld: Bool { state == .dragging || (state == .airborne && thrown) }
+    func heldStep(_ dt: CGFloat) {
+        if state != .airborne { thrown = false }
+        let held = isHeld
+        heldFade += ((held ? 1 : 0) - heldFade) * min(1, dt * (held ? 14 : 4))
+        if held, heldFade > 0.99 { heldFade = 1 }
+        if !held, heldFade < 0.01 { heldFade = 0 }
     }
 
     /// 마우스가 잎새 위로 오면 흐려지고 클릭은 뒤 창으로 넘어간다. ⌥ 를 누르고 있으면 평소처럼 만질 수 있다
@@ -2001,6 +2121,20 @@ final class Pet: NSObject {
         wakeFrames()
     }
 
+    /// 달린 열매를 모두 딴다 (잎새 클릭, 메뉴의 열매 따기)
+    func harvestFruit() {
+        guard growth.fruit > 0 else { return }
+        lastInteraction = clock()
+        nightNap = false
+        let n = growth.harvest()
+        say("\(growth.bloom == .strawberry ? "🍓" : "🧺") \(growth.fruitName) \(n)개 수확!\n지금까지 \(growth.harvests)개 땄어요", duration: 6)
+        for _ in 0..<4 { spawnHeart() }
+        if growth.bloom == .dandelion { blowFluff() }
+        if growth.bloom == .balsam { popSeeds() }
+        jump(height: 300)
+        saveState()
+    }
+
     func pet() {
         lastInteraction = clock()
         if let link = pendingLink, pendingMeeting == nil, message == link.message {
@@ -2009,16 +2143,7 @@ final class Pet: NSObject {
             say("열어 드렸어요!", duration: 2)
             return
         }
-        if growth.fruit > 0, pendingMeeting == nil, state != .sleeping {
-            let n = growth.harvest()
-            say("\(growth.bloom == .strawberry ? "🍓" : "🧺") \(growth.fruitName) \(n)개 수확!\n씨앗 \(n)개를 받았어요", duration: 6)
-            for _ in 0..<4 { spawnHeart() }
-            if growth.bloom == .dandelion { blowFluff() }
-            if growth.bloom == .balsam { popSeeds() }
-            jump(height: 300)
-            saveState()
-            return
-        }
+        if growth.fruit > 0, pendingMeeting == nil, state != .sleeping { harvestFruit(); return }
         if pendingMeeting != nil {
             // 회의 알림 확인
             pendingMeeting = nil
@@ -2032,7 +2157,16 @@ final class Pet: NSObject {
             nightNap = false
             return
         }
+        if let h = scene.holiday, h == .payday || h == .birthday, look.decorOn, hunger <= 0.75 {
+            if h == .payday { spawnCoins() } else { for _ in 0..<3 { spawnHeart() } }
+            if fireworks.isEmpty { launchFireworks(1) }   // 연달아 눌러도 한 발씩
+            cheerUp()
+            say(Pet.freshLine(h == .payday ? Lines.payday : Lines.birthday, after: message))
+            jump(height: 420)
+            return
+        }
         for _ in 0..<3 { spawnHeart() }
+        if hunger <= 0.75 { cheerUp() }
         say(hunger > 0.75 ? Lines.hungry.randomElement()! : Lines.pet.randomElement()!)
         jump(height: 420)
     }
@@ -2040,6 +2174,7 @@ final class Pet: NSObject {
     /// 회의 알림: 자고 있어도 깨서 폴짝 뛰며 말풍선으로 알린다
     func announceMeeting(title: String, start: Date) {
         if state == .sleeping || state == .dragging { set(.idle, for: .infinity) }
+        cheer = nil; cheerTime = 0; quirk = nil   // 회의 알림 얼굴이 먼저
         pendingMeeting = (title, start)
         message = meetingText()
         messageTimer = 1
@@ -2303,6 +2438,9 @@ final class Pet: NSObject {
                 look.vacationNote = "bye:\(end)"
                 look.save()
                 say(look.onVacation(tomorrow) ? "🏖 내일부터 휴가!\n잘 다녀와요, 물 걱정은 마요" : "🏖 주말 지나면 휴가!\n푹 쉬다 와요, 물 걱정은 마요", duration: 10)
+            } else if look.isPayday(now) {
+                say(weekendTomorrow ? "🍗 월급날에 주말까지!\n맛있는 거 먹고 푹 쉬어요" : "🍗 오늘은 월급날!\n맛있는 거 먹으러 가요", duration: 10)
+                if look.decorOn { spawnCoins(); launchFireworks(2) }
             } else if weekendTomorrow {
                 say("🌙 한 주 수고했어요!\n주말 잘 보내요", duration: 8)
             } else {
@@ -2379,7 +2517,8 @@ final class Pet: NSObject {
         let todayKey = dayString(now)
         vacation = look.onVacation(todayKey)
         restDay = look.isRest(todayKey)
-        scene = Scene.at(now, weather: weatherNow, birthday: look.birthday)
+        scene = Scene.at(now, weather: weatherNow, birthday: look.birthday, payday: look.isPayday(now))
+        paydayEve = look.daysToPayday(from: now) == 1
         if let sky = scene.sky, sky != lastSky {
             let wasWet = lastSky == .rain || lastSky == .snow
             lastSky = sky
@@ -2391,14 +2530,24 @@ final class Pet: NSObject {
             }
         }
         let today = dayString(now)
-        if let h = scene.holiday, look.decorOn, look.greetedDay != today, canChat, state != .sleeping {
+        // 기념일 인사는 아침이 되어 말풍선이 비었을 때 한다 (자정 야근 중이나 다른 말 위에 덮지 않게).
+        // 휴가에서 돌아온 날은 그 인사가 먼저다 (routine 에서 이어서 한다)
+        let welcomeBack = look.vacationEnd.map { today > $0 && look.vacationNote != "back:\($0)" && !offDuty } ?? false
+        let greetNow = look.decorOn && look.greetedDay != today && canChat && state != .sleeping && message == nil && !welcomeBack
+            && Calendar.current.component(.hour, from: now) >= Config.nightEnd
+        if let h = scene.holiday, greetNow {
             look.greetedDay = today
             switch h {
             case .christmas: say("🎄 메리 크리스마스!", duration: 8)
             case .seollal: say("🧧 새해 복 많이 받으세요!", duration: 8)
             case .birthday: say("🎂 생일 축하해요!\n오늘은 당신의 날 ♥", duration: 10)
+            case .payday: say("💰 월급날이에요!\n이번 달도 고생 많았어요", duration: 10)
             }
-            for _ in 0..<5 { spawnHeart() }
+            if h == .payday { spawnCoins() } else { for _ in 0..<5 { spawnHeart() } }
+            if h == .payday || h == .birthday { launchFireworks(3) }
+        } else if scene.holiday == nil, paydayEve, greetNow {
+            look.greetedDay = today   // 기념일이 없는 날이라 기념일 인사 기록을 같이 쓴다
+            say("💸 내일이면 월급…!\n조금만 버텨요", duration: 8)
         }
     }
 
@@ -2425,6 +2574,29 @@ final class Pet: NSObject {
         anticCooldown -= dt
         guard anticCooldown <= 0 else { return }
         startAntic(scene.part == .night ? [.yawn, .doze].randomElement()! : Antic.allCases.randomElement()!)
+    }
+
+    /// 잠깐 짓는 표정들의 시간: 어질어질, 쓰다듬은 뒤, 혼잣 표정
+    func faceStep(_ dt: CGFloat) {
+        if dizzyTime > 0 { dizzyTime = max(0, dizzyTime - dt) }
+        if cheerTime > 0 { cheerTime = max(0, cheerTime - dt); if cheerTime == 0 { cheer = nil } }
+        if quirk != nil {
+            quirkLeft -= dt
+            if quirkLeft <= 0 || state != .idle || antic != nil { quirk = nil; quirkCooldown = .random(in: 25...60) }
+            return
+        }
+        guard look.anticsOn, state == .idle, antic == nil, canChat, message == nil, scene.part != .night else { return }
+        quirkCooldown -= dt
+        guard quirkCooldown <= 0 else { return }
+        quirk = Quirk.allCases.randomElement()
+        quirkLeft = 2.4
+    }
+
+    /// 쓰다듬어 주면 잠깐 기쁜 얼굴 (하트 눈·윙크·눈웃음 가운데 하나)
+    func cheerUp() {
+        cheer = [Eyes.heart, .wink, .happy].randomElement()
+        cheerTime = 2.2
+        quirk = nil
     }
 
     func startAntic(_ a: Antic) {
@@ -2657,41 +2829,18 @@ final class Pet: NSObject {
 
     // MARK: 화분
 
-    /// 다른 식물로 바꾼다. 지금 식물은 기록을 그대로 맡겨 두고, 전에 키우던 식물이면 이어서 키운다
-    func isOpen(_ s: Species) -> Bool { Species.isOpen(s, unlocked: unlocked, current: growth.species, garden: garden) }
-
-    /// 아직 안 키워 본 식물을 열고 바로 심는다 (지금 식물은 정원에 보관).
-    /// 처음 한 번은 공짜, 그 뒤로는 지금 화분의 씨앗 하나가 든다
-    @discardableResult
-    func openSpecies(_ s: Species) -> Bool {
-        guard !isOpen(s) else { switchSpecies(s); return true }
-        if freePick {
-            freePick = false
-            SavedState.saveFreePick(false)
-        } else {
-            guard growth.seeds > 0 else { say("씨앗이 있어야 열 수 있어요\n열매를 따면 생겨요", duration: 6); return false }
-            growth.seeds -= 1
-        }
-        unlocked.insert(s.rawValue)
-        SavedState.saveUnlocked(unlocked)
-        switchSpecies(s)
-        say("🌱 \(s.emoji) \(s.title)\(Korean.hasBatchim(s.title) ? "을" : "를") 열었어요!\n\(s.intro)", duration: 8)
-        for _ in 0..<4 { spawnHeart() }
-        return true
-    }
-
     /// 도감 꽃을 화분에 꺼낸다: 다 핀 그 꽃으로 바꾸고, 키우던 식물은 쉬게 보관한다 (보관하는 동안은 자라지 않는다).
-    /// 꺼낸 꽃도 물을 주면 열매를 맺는 진짜 식물이고, 씨앗·연속 기록·이름·화분은 그대로 가져간다
+    /// 꺼낸 꽃도 물을 주면 열매를 맺는 진짜 식물이고, 연속 기록·이름·화분은 그대로 가져간다
     func showBloom(_ b: Bloom) {
         guard Dex.load()[b.rawValue] != nil, growth.bloom != b else { return }
         let base = kept ?? growth
         var g = Growth(species: .sprout, born: dayString(clock()))
         g.bloomKind = b.rawValue
         g.leaves = 5; g.flower = true
-        g.seeds = growth.seeds; g.harvests = growth.harvests
+        g.harvests = growth.harvests
         g.streak = growth.streak; g.lastWaterDay = growth.lastWaterDay; g.neglect = growth.neglect
         g.name = base.name; g.potDesign = base.potDesign; g.lockedSeason = base.lockedSeason
-        if kept == nil { kept = growth; kept?.seeds = 0 }
+        if kept == nil { kept = growth }
         growth = g
         SavedState.saveKept(kept)
         antic = nil
@@ -2701,10 +2850,10 @@ final class Pet: NSObject {
         jump(height: 320)
     }
 
-    /// 꺼내 둔 꽃을 넣고 키우던 식물로 돌아간다. 씨앗과 연속 기록은 지금 화분 것을 이어받는다
+    /// 꺼내 둔 꽃을 넣고 키우던 식물로 돌아간다. 딴 열매 수와 연속 기록은 지금 화분 것을 이어받는다
     @discardableResult func restoreKept(quiet: Bool = false) -> Bool {
         guard var k = kept else { return false }
-        k.seeds += growth.seeds; k.harvests = max(k.harvests, growth.harvests)
+        k.harvests = max(k.harvests, growth.harvests)
         k.streak = growth.streak; k.lastWaterDay = growth.lastWaterDay; k.neglect = growth.neglect
         k.name = growth.name; k.potDesign = growth.potDesign; k.lockedSeason = growth.lockedSeason
         growth = k
@@ -2719,12 +2868,13 @@ final class Pet: NSObject {
         return true
     }
 
+    /// 다른 식물로 바꾼다. 지금 식물은 기록을 그대로 맡겨 두고, 전에 키우던 식물이면 이어서 키운다
     func switchSpecies(_ s: Species) {
         if kept != nil {   // 꺼내 둔 꽃은 넣고 키우던 식물에서 바꾼다
             restoreKept(quiet: true)
             if s == growth.species { say("\(s.emoji) \(s.withObject) 다시 키워요!", duration: 6); jump(height: 300); return }
         }
-        guard s != growth.species, isOpen(s) else { return }
+        guard s != growth.species else { return }
         garden[growth.species.rawValue] = growth
         growth = garden.removeValue(forKey: s.rawValue) ?? Growth(species: s, born: dayString(clock()))
         SavedState.saveGarden(garden)
@@ -2740,7 +2890,7 @@ final class Pet: NSObject {
         growth.isBud ? "✨ 꽃봉오리가 맺혔어요!\n🪴 내 화분에서 진화할 수 있어요" : "🌸 꽃이 피었어요!"
     }
 
-    /// 진화: 꽃봉오리에서 무슨 꽃이 필지 정한다 (도감에 없는 꽃만, 지금 때에 맞는 꽃은 3배)
+    /// 진화: 꽃봉오리에서 무슨 꽃이 필지 정한다 (도감에 없는 꽃만, 다 모았으면 모든 꽃. 지금 때에 맞는 꽃은 3배)
     @discardableResult func evolve() -> Bloom? {
         guard growth.isBud else { return nil }
         let found = Set(Dex.load().keys)
@@ -2751,7 +2901,8 @@ final class Pet: NSObject {
         let b = secret ?? Bloom.pick(found: found, favored: { $0.favored(sc, focusJustDone: focusJustDone, now: now) })
         growth.bloomKind = b.rawValue
         growth.survived = false
-        growth.fruit = max(growth.fruit, 1)   // 피면서 첫 열매(씨앗)가 함께 여문다: 주말엔 꽃을 보고 월요일에 새로 심는다
+        growth.fruit = max(growth.fruit, 1)   // 피면서 첫 열매가 함께 여문다
+        growth.fruitDays = 0
         let isNew = Dex.add(b, day: dayString(clock()))
         let countLine = Dex.countLine(Dex.load())
         saveState()
@@ -2890,13 +3041,13 @@ final class Pet: NSObject {
         }
     }
 
-    /// 받은 씨앗을 심어 같은 식물의 다음 세대를 시작한다
-    func sowSeed() {
-        guard let next = growth.sowed(today: dayString(clock())) else { say("아직 씨앗이 없어요\n열매를 따면 생겨요"); return }
-        growth = next
+    /// 같은 식물을 처음부터 새로 심는다 (새싹은 진화한 뒤에)
+    func replant() {
+        guard growth.canReplant, kept == nil else { return }
+        growth = growth.replanted(today: dayString(clock()))
         hunger = 0.2
         saveState()
-        say("🌰 씨앗을 심었어요!\n\(growth.generation)대째 \(growth.species.isWord) · 조금 더 빨리 자라요", duration: 7)
+        say("🌱 새로 심었어요!\n\(growth.generation)대째 \(growth.species.isWord)", duration: 7)
         for _ in 0..<3 { spawnHeart() }
     }
 
@@ -2915,7 +3066,68 @@ final class Pet: NSObject {
         vel = .zero
         state = .airborne
         userMoved = true
+        thrown = true
         say("짜잔!")
+    }
+
+    static let rocketTime: CGFloat = 0.45
+
+    /// 같은 말을 연달아 하지 않게 고른다
+    static func freshLine(_ lines: [String], after last: String?) -> String {
+        lines.filter { $0 != last }.randomElement() ?? lines[0]
+    }
+
+    /// 생일·월급날 폭죽: n 발을 조금씩 엇갈려 쏘아 올린다
+    func launchFireworks(_ n: Int) {
+        // 말풍선 양옆에서 번갈아 터진다 (가운데는 말풍선에 가린다)
+        let side: CGFloat = Bool.random() ? 1 : -1
+        let hue0 = CGFloat.random(in: 0..<1)
+        for k in 0..<n {
+            fireworks.append((left: Pet.rocketTime + CGFloat(k) * 0.38, launched: false,
+                              x: cx + side * (k % 2 == 0 ? 80 : -80) + .random(in: -10...10), top: gy + Config.plantHeight + .random(in: 50...95),
+                              hue: (hue0 + CGFloat(k) * 0.37).truncatingRemainder(dividingBy: 1)))
+        }
+        wakeFrames()
+    }
+
+    func fireworkStep(_ dt: CGFloat) {
+        guard !fireworks.isEmpty else { return }
+        for i in fireworks.indices {
+            fireworks[i].left -= dt
+            let f = fireworks[i]
+            if !f.launched, f.left <= Pet.rocketTime {
+                fireworks[i].launched = true
+                let start = CGPoint(x: f.x + .random(in: -6...6), y: gy + 24)
+                let t = max(0.05, f.left)
+                particles.append(Particle(pos: start, vel: CGPoint(x: (f.x - start.x) / t, y: (f.top - start.y) / t), life: t, maxLife: t,
+                                          text: "•", color: NSColor(calibratedHue: f.hue, saturation: 0.35, brightness: 1, alpha: 1), size: 10))
+            }
+            if f.left <= 0 {
+                let c = CGPoint(x: f.x, y: f.top)
+                for j in 0..<20 {   // 바깥 불꽃
+                    let a = CGFloat(j) / 20 * 2 * .pi + .random(in: -0.06...0.06), v = CGFloat.random(in: 54...66)
+                    particles.append(Particle(pos: c, vel: CGPoint(x: cos(a) * v, y: sin(a) * v - 12), life: 1.0, maxLife: 1.0, text: "✦",
+                                              color: NSColor(calibratedHue: f.hue, saturation: 0.45, brightness: 1, alpha: 1), size: .random(in: 8...11)))   // 은은한 파스텔
+                }
+                for j in 0..<8 {    // 안쪽 반짝이 (다른 빛깔)
+                    let a = CGFloat(j) / 8 * 2 * .pi + 0.4, v = CGFloat.random(in: 26...36)
+                    particles.append(Particle(pos: c, vel: CGPoint(x: cos(a) * v, y: sin(a) * v - 8), life: 0.8, maxLife: 0.8, text: "•",
+                                              color: NSColor(calibratedHue: (f.hue + 0.5).truncatingRemainder(dividingBy: 1), saturation: 0.3, brightness: 1, alpha: 1), size: 8))
+                }
+            }
+        }
+        fireworks.removeAll { $0.left <= 0 }
+    }
+
+    /// 월급날: 동전이 짤랑 튀어 오른다
+    func spawnCoins() {
+        for i in 0..<6 {
+            let a = (0.25 + 0.5 * CGFloat(i) / 5) * .pi
+            particles.append(Particle(
+                pos: CGPoint(x: cx + .random(in: -10...10), y: gy + Config.plantHeight * 0.6),
+                vel: CGPoint(x: cos(a) * .random(in: 80...110), y: sin(a) * .random(in: 90...120) + 20), life: 1.2, maxLife: 1.2,
+                text: Particle.coin, color: NSColor(calibratedRed: 1, green: 0.8, blue: 0.28, alpha: 1), size: .random(in: 8...10)))
+        }
     }
 
     func spawnHeart() {
@@ -2970,9 +3182,10 @@ final class Pet: NSObject {
         routineTimer -= dt
         if routineTimer <= 0 { routineTimer = 1; routine() }
 
+        // 감은 눈은 0.13초: 켠 틱에는 깎지 않아야 15번에서도 두 프레임, 60번에서는 여덟 프레임 보인다
+        blinking = max(0, blinking - dt)
         blinkTimer -= dt
         if blinkTimer <= 0 { blinking = 0.13; blinkTimer = .random(in: 2...5) }
-        blinking = max(0, blinking - dt)
 
         if pendingMeeting != nil {
             message = meetingText()   // 클릭해서 확인할 때까지 계속 띄운다
@@ -3032,7 +3245,7 @@ final class Pet: NSObject {
                 squash = min(0.5, impact / 2200)
                 if impact > 500 {
                     vel.y = impact * 0.35
-                    if impact > 1400 { say(Lines.landed.randomElement()!) }
+                    if impact > 1400 { say(Lines.landed.randomElement()!); dizzyTime = 1.8 }
                 } else {
                     vel = .zero
                     set(.idle, for: .random(in: 1...2.5))
@@ -3078,6 +3291,9 @@ final class Pet: NSObject {
 
         lookAtMouseIfNear()
         dodgeStep(dt)
+        heldStep(dt)
+        fireworkStep(dt)
+        faceStep(dt)
         squash += (0 - squash) * min(1, dt * 9)
 
         particles = particles.compactMap { p in
@@ -3094,8 +3310,7 @@ final class Pet: NSObject {
     }
 
     /// 펫 눈 위치에서 마우스까지의 벡터 (화면 좌표)
-    func mouseOffset(eyeY: CGFloat) -> CGPoint? {
-        let m = NSEvent.mouseLocation
+    func mouseOffset(eyeY: CGFloat, mouse m: CGPoint = NSEvent.mouseLocation) -> CGPoint? {
         return CGPoint(x: m.x - (origin.x + ox), y: m.y - (origin.y + (gy + eyeY) * scale))
     }
 
@@ -3151,6 +3366,7 @@ final class Pet: NSObject {
             vel = CGPoint(x: max(-1400, min(1400, dragVel.x)), y: max(-1400, min(1400, dragVel.y)))
             state = .airborne
             userMoved = true
+            thrown = true
             return
         }
         // 더블클릭이면 오늘 일정, 한 번이면 (더블클릭이 아닌 게 확실해진 뒤) 쓰다듬기
@@ -3168,6 +3384,7 @@ final class Pet: NSObject {
     // MARK: 그리기
 
     func draw() {
+        drawnMotion = false
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let bw = Config.bodySize.width, bh = Config.bodySize.height
         let decor = look.decorOn
@@ -3227,29 +3444,32 @@ final class Pet: NSObject {
             ctx.fillEllipse(in: CGRect(x: cx - bw * 0.5, y: gy - 5, width: bw, height: 9))
         }
 
-        // 배경 장식: 마우스가 빈 자리에 오면 비쳐 보이게 흐려진다
-        beginBackFade(ctx)
-        if sunTime > 0 { drawSun(ctx, alpha: sunK) }
+        // 배경 장식: 마우스가 빈 자리에 오면 비쳐 보이게 흐려진다.
+        // 잡거나 던진 동안은 창째 움직여 비·눈·구름이 화분에 붙어 다니는 것처럼 보이니 걷어 둔다 (heldFade)
+        if heldFade < 1 {
+            beginBackFade(ctx, hide: heldFade)
+            if sunTime > 0 { drawSun(ctx, alpha: sunK) }
 
-        // 밤하늘 별, 흐린 날 구름 (창 좌표)
-        if weather, sc.part == .night, sc.sunny { drawStars(ctx) }
-        // 해 질 녘 해와 구름은 모양이 거의 안 바뀐다: 한 번 그려 둔 그림을 붙인다 (그라데이션·투명 레이어를 매 프레임 다시 그리지 않게)
-        if weather, sc.part == .evening, sc.sunny {
-            let minute = Int((sc.duskProgress * 120).rounded())   // 해는 1분에 한 번만 내려간다
-            drawSprite(ctx, key: "sunset|\(minute)", rect: CGRect(x: cx - 128, y: gy - 6, width: 84, height: 70)) { c in
-                drawSunset(c, progress: sc.duskProgress)
+            // 밤하늘 별, 흐린 날 구름 (창 좌표)
+            if weather, sc.part == .night, sc.sunny { drawStars(ctx) }
+            // 해 질 녘 해와 구름은 모양이 거의 안 바뀐다: 한 번 그려 둔 그림을 붙인다 (그라데이션·투명 레이어를 매 프레임 다시 그리지 않게)
+            if weather, sc.part == .evening, sc.sunny {
+                let minute = Int((sc.duskProgress * 120).rounded())   // 해는 1분에 한 번만 내려간다
+                drawSprite(ctx, key: "sunset|\(minute)", rect: CGRect(x: cx - 128, y: gy - 6, width: 84, height: 70)) { c in
+                    drawSunset(c, progress: sc.duskProgress)
+                }
             }
-        }
-        if weather, sc.sky == .cloudy {
-            let at = CGPoint(x: cx - 82 + sin(time * 0.25) * 8, y: gy + 178)
-            let box = CGRect(x: -32, y: -14, width: 64, height: 40)
-            drawSprite(ctx, key: "cloud", rect: box.offsetBy(dx: at.x, dy: at.y), anchor: box) { c in
-                drawCloud(c, at: .zero)
+            if weather, sc.sky == .cloudy {
+                let at = CGPoint(x: cx - 82 + sin(time * 0.25) * 8, y: gy + 178)
+                let box = CGRect(x: -32, y: -14, width: 64, height: 40)
+                drawSprite(ctx, key: "cloud", rect: box.offsetBy(dx: at.x, dy: at.y), anchor: box) { c in
+                    drawCloud(c, at: .zero)
+                }
             }
+            // 비·눈·꽃잎·바람은 잎새 뒤로 지나간다 (화분·얼굴·알약 글자 위를 가로지르면 지저분해 보인다)
+            for p in particles where Particle.weather.contains(p.text) { drawParticle(ctx, p) }
+            endBackFade(ctx)
         }
-        // 비·눈·꽃잎·바람은 잎새 뒤로 지나간다 (화분·얼굴·알약 글자 위를 가로지르면 지저분해 보인다)
-        for p in particles where Particle.weather.contains(p.text) { drawParticle(ctx, p) }
-        endBackFade(ctx)
 
         // 해 질 녘에는 잎새 전체에 노을빛을 얹는다
         let dusk = weather && sc.part == .evening && sc.sunny
@@ -3308,7 +3528,7 @@ final class Pet: NSObject {
         case .cactus: shape = drawCactus(ctx, pose)
         case .cherry: shape = drawCherry(ctx, pose, sc: sc)
         }
-        if rainJoy { drawSplashes(ctx, tip: shape.tip) }
+        if rainJoy, heldFade < 1 { drawSplashes(ctx, tip: shape.tip, alpha: 1 - heldFade) }   // 잡혀 있으면 비가 안 보이니 튀는 빗방울도 걷는다
         if decor, sc.holiday == .christmas { drawLights(ctx, along: shape.along) }
         ctx.restoreGState()
         plantTop = shape.top
@@ -3321,7 +3541,7 @@ final class Pet: NSObject {
 
         // 바닥 소품: 오른쪽 이름표, 왼쪽 기념일 물건
         if look.has(.nameTag) { drawNameTag(ctx) }
-        if decor, sc.holiday == .birthday { drawCake(ctx, at: CGPoint(x: -64, y: 0)) }
+        if decor, sc.holiday == .birthday { drawnMotion = true; drawCake(ctx, at: CGPoint(x: -64, y: 0)) }   // 촛불이 초당 2번 일렁인다
         if decor, sc.holiday == .seollal { drawLuckyPouch(ctx, at: CGPoint(x: -62, y: 0)) }
         if decor, sc.holiday == .christmas { drawGift(ctx, at: CGPoint(x: -62, y: 0)) }
 
@@ -3409,8 +3629,20 @@ final class Pet: NSObject {
             if edge < 1 { ctx.setAlpha(edge * edge * (3 - 2 * edge)) }   // 부드럽게 (smoothstep)
         }
         defer { if weather { ctx.restoreGState() } }
+        if p.text == Particle.coin {
+            // 앞뒤로 뒤집히며 납작해졌다 둥글어진다. 끝에서 스르르 사라진다
+            let flip = max(0.15, abs(cos(p.life * 9 + p.size)))
+            let r = CGRect(x: p.pos.x - p.size / 2 * flip, y: p.pos.y - p.size / 2, width: p.size * flip, height: p.size)
+            ctx.saveGState()
+            ctx.setAlpha(min(1, p.life / p.maxLife * 2.5))
+            ctx.setFillColor(p.color.cgColor); ctx.fillEllipse(in: r)
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.78, green: 0.55, blue: 0.12, alpha: 1).cgColor); ctx.setLineWidth(1.1)
+            ctx.strokeEllipse(in: r)
+            ctx.restoreGState()
+            return
+        }
         if p.text == Particle.rainStreak {
-            // 빗줄기는 떨어지는 방향과 같은 방향의 짧은 선. 30번으로 그릴 때는 더 움직인 만큼 꼬리를 늘린다
+            // 빗줄기는 떨어지는 방향과 같은 방향의 짧은 선. 60번보다 느리게(30·20번) 그릴 때는 더 움직인 만큼 꼬리를 늘린다
             let speed = max(1, hypot(p.vel.x, p.vel.y))
             let d = CGPoint(x: p.vel.x / speed * p.size, y: p.vel.y / speed * p.size)
             let tail = CGPoint(x: p.vel.x * blurTime, y: p.vel.y * blurTime)
@@ -3454,11 +3686,13 @@ final class Pet: NSObject {
     }
 
     /// 배경 장식을 흐리게 그리기 시작/끝 (흐려지지 않았으면 아무것도 안 한다)
-    func beginBackFade(_ ctx: CGContext) {
-        guard backFade > 0, !backFadeOpen else { return }
+    /// hide: 그만큼 더 흐리게 (1 이면 안 보인다). 잡거나 던진 동안 배경 날씨를 걷을 때 쓴다
+    func beginBackFade(_ ctx: CGContext, hide: CGFloat = 0) {
+        let alpha = (1 - 0.85 * backFade) * (1 - hide)
+        guard alpha < 1, !backFadeOpen else { return }
         backFadeOpen = true
         ctx.saveGState()
-        ctx.setAlpha(1 - 0.85 * backFade)
+        ctx.setAlpha(alpha)
         ctx.beginTransparencyLayer(auxiliaryInfo: nil)
     }
     func endBackFade(_ ctx: CGContext) {
@@ -3468,12 +3702,18 @@ final class Pet: NSObject {
         ctx.restoreGState()
     }
 
-    enum Eyes { case open, closed, happy, round, half, squeeze }
-    enum Mouth { case smile, grin, frown, flat, o, yawn, drink }
-    enum Brows { case none, sad, focused }
+    enum Eyes { case open, closed, happy, round, half, squeeze, sparkle, heart, wink, dizzy }
+    enum Mouth { case smile, grin, frown, flat, o, yawn, drink, tongue, wavy, pout }
+    enum Brows { case none, sad, focused, raised }
+    /// 가끔 혼자 짓는 표정 (혼자 놀기를 켰을 때, 몇십 초에 한 번 잠깐)
+    enum Quirk: CaseIterable { case wink, tongue, content, curious, whistle }
 
-    /// 얼굴: 상태(잠·물·놀람) > 혼자 놀기 > 기분(회의·집중·목마름·만족) 순서로 정한다
-    func drawFace(_ ctx: CGContext, thirst: CGFloat, wilt: CGFloat) {
+    struct Face: Equatable { var eyes: Eyes; var mouth: Mouth; var brows: Brows; var cheek: CGFloat; var tired: Bool }
+
+    /// 지금 지을 얼굴을 정한다. 잠·물 마시기·놀람 같은 상태는 그대로 짓고,
+    /// 서 있거나 걸을 때는 기분(회의·집중·목마름·월급날·혼잣 표정·날씨·요일 등 앞선 하나) → 혼자 놀기 몸짓 → 쓰다듬은 뒤 → 움찔 순서로 덮는다.
+    /// 세게 떨어져 어질어질하면 마지막에 모두 덮는다
+    func face(thirst: CGFloat, wilt: CGFloat) -> Face {
         var eyes = Eyes.open, mouth = Mouth.smile, brows = Brows.none
         var cheek: CGFloat = 1
         var tired = false
@@ -3481,8 +3721,17 @@ final class Pet: NSObject {
         case .sleeping: eyes = .closed; mouth = .flat
         case .happy: eyes = .happy; mouth = .grin; cheek = 1.5
         case .drinking: eyes = .happy; mouth = .drink
-        case .dragging, .airborne: eyes = .round; mouth = .o
+        case .dragging, .airborne:
+            eyes = .round; mouth = .o
+            if let c = cheer, state == .airborne, !thrown, pendingMeeting == nil { eyes = c; mouth = c == .wink ? .tongue : .grin; cheek = 1.6 }   // 쓰다듬어 줘서 폴짝
         case .idle, .walking:
+            let cal = Calendar.current, now = clock()
+            let hour = cal.component(.hour, from: now), weekday = cal.component(.weekday, from: now)
+            let workday = look.workOn && !restDay
+            let nowMin = hour * 60 + cal.component(.minute, from: now)
+            // 심심함은 오늘 10시부터 센다 (어젯밤·주말 사이는 빼고), 퇴근 전까지만
+            let tenAM = cal.date(bySettingHour: 10, minute: 0, second: 0, of: now) ?? now
+            let ignored = now.timeIntervalSince(max(lastInteraction, tenAM))
             if pendingMeeting != nil {
                 eyes = .round; mouth = .o                        // 회의 알림: 놀란 눈
             } else if focusEnd != nil {
@@ -3497,14 +3746,38 @@ final class Pet: NSObject {
                 eyes = .half; mouth = .flat; cheek = 0.5; tired = true   // 야근: 퀭한 눈에 다크서클
             } else if lowBattery {
                 eyes = .half; mouth = .flat                      // 배터리 부족: 졸림
+            } else if scene.holiday == .payday, look.decorOn, thirst <= 0.5, wilt <= 0.35 {
+                eyes = .happy; mouth = .grin; cheek = 1.6        // 월급날: 신났다 (목마르면 목마른 얼굴이 먼저)
             } else if look.decorOn, look.skyOn, scene.rainy, !growth.species.likesRain {
                 brows = .sad; mouth = .flat                      // 선인장: 비는 별로
             } else if look.decorOn, look.skyOn, scene.rainy {
                 mouth = .grin; cheek = 1.5                       // 비: 반갑다
             } else if thirst > 0.5 || wilt > 0.35 {
                 brows = .sad; mouth = .frown; cheek = 0.4        // 목마름: 시무룩
+            } else if paydayEve, scene.holiday == nil, look.decorOn {
+                eyes = .half; brows = .sad; cheek = 0.7          // 월급 전날: 지쳤지만 웃는다
+            } else if let q = quirk {
+                switch q {                                       // 가끔 혼자 짓는 표정
+                case .wink: eyes = .wink; mouth = .grin
+                case .tongue: eyes = .happy; mouth = .tongue     // 메롱
+                case .content: eyes = .happy; cheek = 1.5        // 흐뭇
+                case .curious: eyes = .round; brows = .raised; mouth = .o   // 갸웃?
+                case .whistle: eyes = .closed; mouth = .pout     // 휘파람
+                }
+            } else if look.decorOn, look.skyOn, scene.hot {
+                mouth = .tongue                                  // 더운 날: 헥헥 (땀방울은 따로 흐른다)
+            } else if look.decorOn, look.skyOn, scene.cold {
+                mouth = .wavy; cheek = 1.8                       // 추운 날: 덜덜, 볼이 빨갛다
             } else if hunger < 0.2 {
                 mouth = .grin; cheek = 1.6                       // 물 마신 지 얼마 안 됨: 볼 빨간 미소
+            } else if growth.fruit > 0 {
+                eyes = .sparkle                                  // 열매가 열렸다: 자랑하고 싶어 반짝반짝
+            } else if workday, weekday == 6, hour >= 15, nowMin < look.offWork {
+                eyes = .sparkle; mouth = .grin                   // 금요일 오후: 퇴근이 코앞
+            } else if workday, weekday == 2, hour >= Config.nightEnd, hour < 12 {
+                eyes = .half; brows = .sad; mouth = .flat        // 월요일 아침: 월요병
+            } else if workday, ignored > 3 * 3600, nowMin < look.offWork {
+                mouth = .pout                                    // 세 시간 넘게 안 놀아 줬다: 뾰로통
             }
             switch antic {
             case .yawn?: eyes = .closed; mouth = .yawn
@@ -3513,11 +3786,26 @@ final class Pet: NSObject {
             case .doze?: eyes = .half; mouth = .flat; brows = .none
             case nil: break
             }
+            if let c = cheer, cheerTime > 0, pendingMeeting == nil {
+                eyes = c; mouth = c == .wink ? .tongue : .grin; cheek = 1.6; brows = .none; tired = false   // 쓰다듬은 뒤: 기뻐서
+            }
             if dodge > 0.25, pendingMeeting == nil {
-                eyes = dodge > 0.85 ? .squeeze : .round; mouth = .o; brows = .none; cheek = 1.3   // 이크! 놀라 움찔
+                eyes = dodge > 0.85 ? .squeeze : .round; mouth = .o; brows = .none; cheek = 1.3; tired = false   // 이크! 놀라 움찔
             }
         }
 
+        if dizzyTime > 0, state == .idle || state == .airborne {
+            eyes = .dizzy; mouth = .wavy; brows = .none; cheek = 1; tired = false   // 세게 떨어져 어질어질 (눈이 빙글빙글 돈다)
+        }
+
+        return Face(eyes: eyes, mouth: mouth, brows: brows, cheek: cheek, tired: tired)
+    }
+
+    /// 얼굴을 그린다 (고르는 건 face)
+    func drawFace(_ ctx: CGContext, thirst: CGFloat, wilt: CGFloat) {
+        let f = face(thirst: thirst, wilt: wilt)
+        let eyes = f.eyes, mouth = f.mouth, brows = f.brows, cheek = f.cheek, tired = f.tired
+        if eyes == .dizzy { drawnMotion = true }
         let line = Config.lineColor.cgColor
         let faceX: CGFloat = 3 * facing   // 바라보는 쪽으로 얼굴이 살짝 옮겨 간다
         let eyeY = Config.eyeY
@@ -3569,6 +3857,42 @@ final class Pet: NSObject {
                 ctx.fillEllipse(in: CGRect(x: ex - 3.5, y: eyeY - 5, width: 7, height: 5))
                 ctx.move(to: CGPoint(x: ex - 4.5, y: eyeY - 0.5)); ctx.addLine(to: CGPoint(x: ex + 4.5, y: eyeY - 0.5))
                 ctx.strokePath()
+            case .sparkle:
+                // 반짝이는 큰 눈: 하이라이트 두 개
+                let r = CGRect(x: ex - 4.6 + look.x, y: eyeY - 6 + look.y, width: 9.2, height: 12)
+                ctx.setFillColor(NSColor(calibratedWhite: 0.12, alpha: 1).cgColor); ctx.fillEllipse(in: r)
+                ctx.setFillColor(.white)
+                ctx.fillEllipse(in: CGRect(x: r.minX + 1.2, y: r.maxY - 4.6, width: 3.6, height: 3.6))
+                ctx.fillEllipse(in: CGRect(x: r.maxX - 3, y: r.minY + 1.6, width: 1.8, height: 1.8))
+            case .heart:
+                let h = CGMutablePath()
+                h.move(to: CGPoint(x: ex, y: eyeY - 4.5))
+                h.addCurve(to: CGPoint(x: ex, y: eyeY + 2.2), control1: CGPoint(x: ex - 7.5, y: eyeY + 0.5), control2: CGPoint(x: ex - 3.8, y: eyeY + 6.5))
+                h.addCurve(to: CGPoint(x: ex, y: eyeY - 4.5), control1: CGPoint(x: ex + 3.8, y: eyeY + 6.5), control2: CGPoint(x: ex + 7.5, y: eyeY + 0.5))
+                ctx.setFillColor(NSColor(calibratedRed: 0.93, green: 0.3, blue: 0.4, alpha: 1).cgColor)
+                ctx.addPath(h); ctx.fillPath()
+            case .wink:
+                if side * facing > 0 {   // 바라보는 쪽 눈만 찡긋
+                    ctx.move(to: CGPoint(x: ex - 4, y: eyeY - 2))
+                    ctx.addLine(to: CGPoint(x: ex, y: eyeY + 2))
+                    ctx.addLine(to: CGPoint(x: ex + 4, y: eyeY - 2))
+                    ctx.strokePath()
+                } else {
+                    let r = CGRect(x: ex - 3.5 + look.x, y: eyeY - 5 + look.y, width: 7, height: 10)
+                    ctx.setFillColor(NSColor(calibratedWhite: 0.12, alpha: 1).cgColor); ctx.fillEllipse(in: r)
+                    ctx.setFillColor(.white)
+                    ctx.fillEllipse(in: CGRect(x: r.minX + 1.2, y: r.maxY - 4, width: 3, height: 3))
+                }
+            case .dizzy:
+                // 빙글빙글 소용돌이
+                let spin = time * 7 * side
+                let sp = CGMutablePath()
+                for k in 0...28 {
+                    let t = CGFloat(k) / 28, a = spin + t * 3.6 * .pi, r = 0.6 + t * 4.4
+                    let pt = CGPoint(x: ex + cos(a) * r, y: eyeY + sin(a) * r)
+                    if k == 0 { sp.move(to: pt) } else { sp.addLine(to: pt) }
+                }
+                ctx.setLineWidth(1.6); ctx.addPath(sp); ctx.strokePath(); ctx.setLineWidth(2.4)
             case .open:
                 if blinking > 0 {
                     ctx.move(to: CGPoint(x: ex - 4, y: eyeY)); ctx.addLine(to: CGPoint(x: ex + 4, y: eyeY))
@@ -3589,6 +3913,9 @@ final class Pet: NSObject {
                 ctx.strokePath()
             case .focused:
                 ctx.move(to: CGPoint(x: ex - side * 4, y: eyeY + 7)); ctx.addLine(to: CGPoint(x: ex + side * 4, y: eyeY + 10))
+                ctx.strokePath()
+            case .raised:
+                ctx.move(to: CGPoint(x: ex - 4, y: eyeY + 9)); ctx.addQuadCurve(to: CGPoint(x: ex + 4, y: eyeY + 9), control: CGPoint(x: ex, y: eyeY + 13.5))
                 ctx.strokePath()
             case .none: break
             }
@@ -3627,6 +3954,29 @@ final class Pet: NSObject {
             ctx.move(to: CGPoint(x: faceX - 5, y: my + 1))
             ctx.addQuadCurve(to: CGPoint(x: faceX, y: my), control: CGPoint(x: faceX - 2.5, y: my - 3))
             ctx.addQuadCurve(to: CGPoint(x: faceX + 5, y: my + 1), control: CGPoint(x: faceX + 2.5, y: my - 3))
+            ctx.strokePath()
+        case .tongue:
+            // 웃는 입 아래로 혀를 빼꼼 (메롱·헥헥)
+            let t = CGRect(x: faceX - 2.4 + facing * 0.8, y: my - 5.2, width: 4.8, height: 5.4)
+            ctx.setFillColor(NSColor(calibratedRed: 0.98, green: 0.55, blue: 0.6, alpha: 1).cgColor); ctx.fillEllipse(in: t)
+            ctx.setLineWidth(1.4); ctx.strokeEllipse(in: t); ctx.setLineWidth(2)
+            ctx.move(to: CGPoint(x: faceX - 5, y: my + 1))
+            ctx.addQuadCurve(to: CGPoint(x: faceX + 5, y: my + 1), control: CGPoint(x: faceX, y: my - 2.5))
+            ctx.strokePath()
+        case .wavy:
+            // 덜덜·어질어질: 물결 입
+            ctx.move(to: CGPoint(x: faceX - 5, y: my))
+            for i in 1...4 {
+                let x = faceX - 5 + 2.5 * CGFloat(i)
+                ctx.addQuadCurve(to: CGPoint(x: x, y: my), control: CGPoint(x: x - 1.25, y: my + (i % 2 == 0 ? -1.8 : 1.8)))
+            }
+            ctx.strokePath()
+        case .pout:
+            // 삐죽 내민 입 (휘파람·뾰로통): 바라보는 쪽으로 볼록한 3
+            let f = facing
+            ctx.move(to: CGPoint(x: faceX - f * 1.2, y: my + 3.4))
+            ctx.addQuadCurve(to: CGPoint(x: faceX - f * 0.4, y: my), control: CGPoint(x: faceX + f * 3.6, y: my + 3.2))
+            ctx.addQuadCurve(to: CGPoint(x: faceX - f * 1.2, y: my - 3.4), control: CGPoint(x: faceX + f * 3.6, y: my - 3.2))
             ctx.strokePath()
         }
     }
@@ -3775,12 +4125,12 @@ final class Pet: NSObject {
     }
 
     /// 비 오는 날: 잎 위로 빗방울이 톡톡 튄다 (자리마다 번갈아)
-    func drawSplashes(_ ctx: CGContext, tip: CGPoint) {
+    func drawSplashes(_ ctx: CGContext, tip: CGPoint, alpha: CGFloat = 1) {
         let spots = [CGPoint(x: -38, y: 102), CGPoint(x: 34, y: 118), CGPoint(x: tip.x + 4, y: tip.y + 36)]
         for (i, p) in spots.enumerated() {
             let on = sin(time * 2.6 + CGFloat(i) * 2.1)
             guard on > 0.2 else { continue }
-            ctx.setStrokeColor(NSColor(calibratedRed: 0.45, green: 0.65, blue: 0.9, alpha: 0.9 * on).cgColor)
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.45, green: 0.65, blue: 0.9, alpha: 0.9 * on * alpha).cgColor)
             ctx.setLineWidth(1.4)
             for a in [CGFloat(-0.9), 0, 0.9] {
                 ctx.move(to: CGPoint(x: p.x + sin(a) * 3, y: p.y + cos(a) * 3))
@@ -4299,7 +4649,7 @@ final class Pet: NSObject {
             }
         }
         // 덤으로 피는 꽃: 가을 코스모스, 생일·기념일 장미
-        if let bloom, growth.flower, (bloom == .cosmos && sc.season == .autumn) || (bloom == .rose && sc.holiday != nil) {
+        if let bloom, growth.flower, (bloom == .cosmos && sc.season == .autumn) || (bloom == .rose && sc.celebrating) {
             let p = onStem(0.7)
             let side: CGFloat = bloom == .cosmos ? 1 : -1
             let c = CGPoint(x: p.x + side * 16, y: p.y + 10)
@@ -4392,6 +4742,7 @@ final class Pet: NSObject {
         ctx.fillEllipse(in: CGRect(x: c.x - 4.2, y: c.y + 1, width: 1.8, height: 5))   // 윤기
         ctx.restoreGState()
         ctx.setStrokeColor(Config.potLine.cgColor); ctx.setLineWidth(1.4); ctx.addPath(bud); ctx.strokePath()
+        drawnMotion = true   // 반짝이가 초당 20pt 가까이 돈다
         for i in 0..<3 {
             let a = time * 1.2 + CGFloat(i) * 2.094
             sparkle(ctx, at: CGPoint(x: c.x + cos(a) * 17, y: c.y + 3 + sin(a) * 10),
@@ -4789,6 +5140,7 @@ final class Pet: NSObject {
                 ctx.restoreGState()
             }
             if focusEnd != nil {   // 집중하는 동안 향기가 피어오른다
+                drawnMotion = true
                 for k in 0..<4 {
                     let ph = (time * 0.35 + CGFloat(k) * 0.25).truncatingRemainder(dividingBy: 1)
                     dot(ctx, CGPoint(x: sin(ph * 6 + CGFloat(k)) * 7, y: 26 + ph * 30), 1.8,
@@ -5795,6 +6147,7 @@ final class Pet: NSObject {
                 var s: CGFloat = 0.9 + CGFloat(i) * 0.05, alpha: CGFloat = 1
                 if i == 3 {
                     if phase >= 10, phase < 11.2 {             // 툭 떨어진다
+                        drawnMotion = true
                         let k = (phase - 10) / 1.2
                         at.y -= k * k * 34; at.x += k * 3; angle += k * 1.3
                         alpha = 1 - max(0, (k - 0.55) / 0.45)
@@ -5940,6 +6293,7 @@ final class Pet: NSObject {
             // 다른 잎은 이따금 떨어져 내린다
             let ph = (time / 8.5).truncatingRemainder(dividingBy: 1)
             if ph < 0.72 {
+                drawnMotion = true   // 떨어지는 잎이 뱅글 돌며 초당 15pt 넘게 움직인다
                 let t = ph / 0.72
                 let at = CGPoint(x: -4 + t * 10 + sin(t * 9) * 4, y: 24 - t * 40)
                 ctx.saveGState()
@@ -5950,6 +6304,7 @@ final class Pet: NSObject {
             }
             // 마지막 잎새: 짧은 잎자루에 매달려 흔들린다 (비·눈 오는 날엔 세차게, 그래도 떨어지지 않는다)
             let stormy = sc.sky == .rain || sc.sky == .snow
+            if stormy { drawnMotion = true }   // 세차게 흔들리는 잎 끝이 초당 30pt 넘게 움직인다
             let sway = stormy ? sin(time * 4.2) * 0.2 + sin(time * 9.7) * 0.06 : sin(time * 1.2) * 0.08
             let node = CGPoint(x: -7.2, y: 13.5), hang = CGPoint(x: 2.6, y: 15.2)
             ctx.setStrokeColor(Config.leafLine.cgColor); ctx.setLineWidth(ow(1.3))
@@ -6032,7 +6387,8 @@ final class Pet: NSObject {
             facet.closeSubpath()
             ctx.setFillColor(rgb(1, 0.9, 0.55).cgColor); ctx.addPath(facet); ctx.fillPath()
             sparkle(ctx, at: CGPoint(x: -1, y: 1), r: 2.2, color: .white)
-            // 꽃잎 끝이 차례로 반짝
+            // 꽃잎 끝이 차례로 반짝 (반짝이가 0.77초마다 크게 피었다 진다)
+            drawnMotion = true
             let beat = time * 1.3
             let tip = Int(beat) % 8, k = beat - floor(beat)
             let ta = .pi / 2 + CGFloat(tip) / 8 * 2 * .pi + spin
@@ -6126,7 +6482,7 @@ final class Pet: NSObject {
         return img
     }
 
-    /// 완성체 열매: 딸기·민들레 홀씨·장미 열매 (나머지는 씨앗 꼬투리)
+    /// 완성체 열매: 딸기·민들레 홀씨·장미 열매 (나머지는 꼬투리)
     func drawBloomFruit(_ ctx: CGContext, _ b: Bloom, along onStem: (CGFloat) -> CGPoint, wilt: CGFloat) {
         switch b {
         case .strawberry:
@@ -6395,7 +6751,8 @@ final class Pet: NSObject {
         let spring = decor && ps.season == .spring && !bare
         if spring {
             petalCarpet(ctx)
-            // 봄바람에 휘날리는 벚꽃잎: 오른쪽으로 비스듬히 흘러가며 뱅글뱅글 돈다
+            // 봄바람에 휘날리는 벚꽃잎: 오른쪽으로 비스듬히 흘러가며 뱅글뱅글 돈다 (초당 40pt 가까이)
+            drawnMotion = true
             for k in 0..<12 {
                 let speed = 0.16 + CGFloat(k % 4) * 0.03
                 let phase = (time * speed + CGFloat(k) * 0.37).truncatingRemainder(dividingBy: 1)
@@ -6964,6 +7321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var sleepItem: NSMenuItem!
     var termSource: DispatchSourceSignal?
     var nextMeetingItem: NSMenuItem!
+    var paydayItem: NSMenuItem!
     var todayItem: NSMenuItem!
     var workItem: NSMenuItem!
     var focusItem: NSMenuItem!
@@ -7087,6 +7445,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         todayItem.target = self
         nextMeetingItem = menu.addItem(withTitle: "📅 다음 회의", action: #selector(openCalendarSettings), keyEquivalent: "")
         nextMeetingItem.target = self
+        paydayItem = menu.addItem(withTitle: "💰 월급날", action: nil, keyEquivalent: "")
+        paydayItem.isEnabled = false
         menu.addItem(.separator())
         potMenu.autoenablesItems = false
         menu.addItem(withTitle: "🪴 내 화분", action: nil, keyEquivalent: "").submenu = potMenu
@@ -7122,6 +7482,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         workItem.state = pet.look.workOn ? .on : .off
         todayItem.isHidden = !pet.look.workOn
         nextMeetingItem.isHidden = !pet.look.workOn
+        let payLeft = pet.look.daysToPayday(from: pet.clock())
+        paydayItem.isHidden = payLeft == nil
+        paydayItem.title = AppDelegate.paydayLine(payLeft ?? 0)
         if !meetings.authorized {
             nextMeetingItem.title = "📅 캘린더 접근 허용하기…"
             nextMeetingItem.isEnabled = true
@@ -7134,7 +7497,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// "🌵 선인장 2대째 · 잎 4장 · 🌸 · 🍅 2 · 연속 5일 · ☀️ 집중 1/4 · 💧 과습"
+    /// "💰 오늘은 월급날!" · "💰 월급까지 D-5"
+    static func paydayLine(_ days: Int) -> String { days == 0 ? "💰 오늘은 월급날!" : "💰 월급까지 D-\(days)" }
+
     /// "약 20분" · "약 3시간" · "약 2일"
     static func roughly(_ secs: Double) -> String {
         let mins = max(1, Int((secs / 60).rounded()))
@@ -7169,6 +7534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// growthLine 에 보여 줄, 쉬고 있는 원래 식물 (꺼낸 도감 꽃이 있을 때)
     static var keptForLine: Growth? { (NSApp.delegate as? AppDelegate)?.pet?.kept }
 
+    /// "🌵 선인장 2대째 · 가지 4개 · 🌸 · 🧺 열매 2 · 연속 5일 · ☀️ 집중 1/4 · 💧 과습"
     static func growthLine(_ g: Growth) -> String {
         var parts = ["\(g.emoji) \(g.title)\(g.generation > 1 ? " \(g.generation)대째" : "")"]
         let branchy = g.species == .cactus || g.species.isBonsai
@@ -7178,7 +7544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if g.species == .sprout, g.bloom == nil, !g.flower {   // 꽃봉오리까지 물 준 날: 5일이면 꽃봉오리
             parts.append("🌼 꽃봉오리까지 \(g.budDays)/5")
         }
-        if g.fruit > 0 { parts.append("🌰 \(g.fruit)") }
+        if g.fruit > 0 { parts.append("🧺 열매 \(g.fruit)") }
         parts.append("연속 \(g.streak)일")
         let sproutSunDone = g.species == .sprout && g.bloom == nil && !g.flower && !g.canSunBoost(today: Pet.dayFormat.string(from: Date()))
         parts.append(sproutSunDone ? "☀️ 오늘 앞당김 끝" : "☀️ 집중 \(g.sun % 4)/4")
@@ -7186,7 +7552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return parts.joined(separator: " · ")
     }
 
-    /// 내 화분: 열매 따기 · 씨앗 심기 → 다른 식물 키우기 (식물 목록은 하위 메뉴)
+    /// 내 화분: 열매 따기 · 새로 심기 → 다른 식물 키우기 (식물 목록은 하위 메뉴)
     func rebuildPotMenu() {
         potMenu.removeAllItems()
         let g = pet.growth
@@ -7209,29 +7575,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let sunInfo = potMenu.addItem(withTitle: "☀️ 햇빛 \(g.sun % 4)/4 · 집중 25분마다 하나, \(sunNext)",
                                       action: nil, keyEquivalent: "")
         sunInfo.isEnabled = false
-        let sow = potMenu.addItem(withTitle: g.seeds > 0 ? "🌰 씨앗 심기 · \(g.generation + 1)대째 시작, 더 빨리 자라요 (씨앗 \(g.seeds)개)" : "🌰 씨앗 없음 (열매를 따면 생겨요)",
-                                  action: #selector(sowSeed), keyEquivalent: "")
+        let sow = potMenu.addItem(withTitle: g.canReplant ? "🌱 새로 심기 · \(g.generation + 1)대째를 처음부터" : "🌱 새로 심기 · 진화하고 나면 할 수 있어요",
+                                  action: #selector(replant), keyEquivalent: "")
         sow.target = self
-        sow.isEnabled = g.seeds > 0 && pet.kept == nil
-        if pet.kept != nil { sow.title = "🌰 씨앗 심기는 키우던 식물로 돌아가서 (씨앗 \(g.seeds)개)" }
+        sow.isEnabled = g.canReplant && pet.kept == nil
+        if pet.kept != nil { sow.title = "🌱 새로 심기는 키우던 식물로 돌아가서" }
         potMenu.addItem(.separator())
 
         let speciesMenu = NSMenu()
         speciesMenu.autoenablesItems = false
         let cur = pet.kept ?? g   // 도감 꽃을 꺼내 둔 동안은 쉬고 있는 원래 식물 기준
         for s in Species.allCases {
-            let item: NSMenuItem
-            if pet.isOpen(s) {
-                let kept = s == cur.species ? cur : pet.garden[s.rawValue]
-                let note = kept.map { "잎 \($0.leaves) · 연속 \($0.streak)일" } ?? "새로 심기"
-                item = speciesMenu.addItem(withTitle: "\(s.emoji) \(s.title) — \(s.intro) (\(note))", action: #selector(chooseSpecies(_:)), keyEquivalent: "")
-            } else {
-                // 아직 안 키워 본 식물: 처음 한 번은 공짜, 그 뒤엔 씨앗 하나로 연다
-                let can = pet.freePick || g.seeds > 0
-                let how = pet.freePick ? "처음 한 번은 씨앗 없이 열기" : g.seeds > 0 ? "씨앗 1개로 열기" : "열매를 따서 씨앗을 모으면 열려요"
-                item = speciesMenu.addItem(withTitle: "🔒 \(s.emoji) \(s.title) — \(s.intro) (\(how))", action: can ? #selector(openSpecies(_:)) : nil, keyEquivalent: "")
-                item.isEnabled = can
-            }
+            let kept = s == cur.species ? cur : pet.garden[s.rawValue]
+            let note = kept.map { "잎 \($0.leaves) · 연속 \($0.streak)일" } ?? "새로 심기"
+            let item = speciesMenu.addItem(withTitle: "\(s.emoji) \(s.title) — \(s.intro) (\(note))", action: #selector(chooseSpecies(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = s.rawValue
             item.state = s == cur.species ? .on : .off
@@ -7265,24 +7622,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.say("🪧 이제 내 이름은 '\(pet.growth.tagName)'!\(note)", duration: 6)
     }
 
-    /// 잠긴 식물을 씨앗 하나로 열기 (확인을 받고)
-    @objc func openSpecies(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let s = Species(rawValue: raw) else { return }
-        let g = pet.growth
-        NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        let free = pet.freePick
-        alert.messageText = free ? "\(s.emoji) \(s.withObject) 열까요?" : "씨앗 하나로 \(s.emoji) \(s.withObject) 열까요?"
-        let cost = free ? "처음 한 번은 씨앗 없이 열 수 있어요. 다음부터는 열매에서 받은 씨앗이 하나씩 들어요."
-                        : "남는 씨앗 \(g.seeds - 1)개."
-        alert.informativeText = "\(s.intro)\n지금 \(g.species.title)\(Korean.hasBatchim(g.species.title) ? "은" : "는") 그대로 정원에 보관되고, 한 번 연 식물은 언제든 다시 고를 수 있어요.\n\(cost)"
-        alert.addButton(withTitle: "열고 심기")
-        alert.addButton(withTitle: "취소")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        pet.openSpecies(s)
-        rebuildPotMenu()
-    }
-
     @objc func chooseSpecies(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let s = Species(rawValue: raw) else { return }
         pet.switchSpecies(s)
@@ -7299,22 +7638,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.saveState()
         pet.say("🏺 \(d.name)\(Korean.hasBatchim(d.name) ? "으로" : "로") 바꿨어요!", duration: 5)
     }
-    @objc func harvest() { pet.pet() }
+    @objc func harvest() { pet.harvestFruit() }
     @objc func evolve() { pet.evolve() }
-    @objc func sowSeed() {
+    @objc func replant() {
         let g = pet.growth
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "씨앗을 심을까요?"
-        var next = g; next.generation += 1
+        alert.messageText = "\(g.species.withObject) 새로 심을까요?"
         let growText = g.species == .sprout
-            ? "새 새싹은 물을 5일 받으면 꽃봉오리가 맺혀요. 하루 걸러도, 주말을 넘겨도 준 날은 이어서 세요. 집중으로 햇빛 4개(100분)를 모으면 하루치를 더 채워요 (하루 한 번). 평일에 꼬박꼬박 주면 한 주에 도감 하나, 주말까지 주면 더 빨리 모여요. 무슨 꽃이 필지는 진화해 봐야 알아요 (도감에 있는 꽃은 안 나와요)."
-            : "대를 이은 만큼 더 빨리 자라요: 새 잎은 \(next.leafEvery(winter: false))일마다, 꽃은 연속 \(next.bloomAt)일, 열매는 연속 \(next.fruitAt)일부터. (지금 \(g.leafEvery(winter: false))일 · \(g.bloomAt)일 · \(g.fruitAt)일)"
-        alert.informativeText = "지금 \(g.title)\(Korean.hasBatchim(g.title) ? "은" : "는") 씨앗에게 자리를 내주고, \(next.generation)대째가 같은 화분에서 새로 자라요. 잎·꽃·연속 기록은 처음부터 시작해요.\n\n\(growText)\n씨앗은 아직 안 키워 본 식물을 여는 데도 쓸 수 있어요."
-        alert.addButton(withTitle: "심기")
+            ? "새 새싹은 물을 5일 받으면 꽃봉오리가 맺혀요. 무슨 꽃이 필지는 진화해 봐야 알아요 "
+                + (Bloom.normal.allSatisfy { Dex.load()[$0.rawValue] != nil } ? "(도감을 다 모아서 이제 모든 꽃이 다시 나와요)." : "(도감에 있는 꽃은 안 나와요).")
+            : "잎이 다 차고 연속 \(g.bloomAt)일 물을 주면 꽃이 펴요."
+        let fruitText = g.fruit > 0 ? " 달린 열매 \(g.fruit)개는 따서 담아 둘게요." : ""
+        alert.informativeText = "\(g.generation + 1)대째가 같은 화분에서 처음부터 자라요. 잎·꽃·연속 기록은 새로 시작하고, 이름·화분·도감은 그대로예요.\(fruitText)\n\n\(growText)"
+        alert.addButton(withTitle: "새로 심기")
         alert.addButton(withTitle: "취소")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        pet.sowSeed()
+        pet.replant()
     }
 
     /// "12월 24일 ~ 12월 31일" (하루면 "12월 24일")
@@ -7451,6 +7791,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.updateScene(Date())
         pet.say("🎂 \(birthdayLabel(mmdd) ?? mmdd), 기억할게요!")
     }
+
+    /// 월급날 정하기: 1~31일, 0이면 말일, 음수면 지운다
+    func setPayday(_ v: Int) {
+        pet.look.payday = (0...31).contains(v) ? v : nil
+        pet.look.save()
+        pet.updateScene(pet.clock())
+        guard let day = pet.look.payday else { pet.say("월급날을 지웠어요"); return }
+        let left = pet.look.daysToPayday(from: pet.clock()) ?? 0
+        pet.say("💰 매달 \(AppDelegate.paydayLabel(day)), 기억할게요!\n\(left == 0 ? "마침 오늘이에요!" : "D-\(left)")", duration: 6)
+    }
+
+    static func paydayLabel(_ day: Int) -> String { day == 0 ? "말일" : "\(day)일" }
 
     @objc func toggleWeekendOff() {
         pet.look.weekendOff.toggle()
@@ -7693,13 +8045,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 📖 새싹 도감: 진화해서 만난 꽃과 아직 못 만난 꽃(힌트)
     @objc func openDex() {
-        let now: () -> (Bloom?, String?) = { [weak self] in (self?.pet.growth.bloom, self?.pet.kept?.title) }
-        let (shown, keptTitle) = now()
+        let pot = DexPot { [weak self] in (self?.pet.growth.bloom, self?.pet.kept?.title) }
         let found = Dex.load()
         var icons: [String: NSImage] = [:]
         for b in Bloom.allCases where found[b.rawValue] != nil { icons[b.rawValue] = pet.bloomIcon(b) }
-        let host = NSHostingController(rootView: DexView(found: found, icons: icons, shown: shown, keptTitle: keptTitle,
-                                                         pick: { [weak self] in self?.showBloom($0) }, refresh: now))
+        let host = NSHostingController(rootView: DexView(found: found, icons: icons, pot: pot,
+                                                         pick: { [weak self] in self?.showBloom($0) }))
         host.sizingOptions = []
         if dexWindow == nil {
             let w = SettingsWindow(contentViewController: host)
@@ -7899,19 +8250,39 @@ enum Uninstaller {
 
 // MARK: - 도감 창
 
+/// 도감 창이 보여 주는 지금 화분 상태. 버튼을 누르면 잎새에서 다시 읽는다
+/// (@State 는 macOS 27 SDK 에서 매크로라 Command Line Tools 만 있으면 빌드가 안 되어 ObservableObject 로 둔다)
+final class DexPot: ObservableObject {
+    private(set) var shown: Bloom?      // 지금 화분에 있는 꽃
+    private(set) var keptTitle: String? // 쉬고 있는 원래 식물 (꺼낸 꽃이 있을 때)
+    private let read: () -> (Bloom?, String?)
+
+    init(read: @escaping () -> (Bloom?, String?)) {
+        self.read = read
+        (shown, keptTitle) = read()
+    }
+
+    func reload() {
+        objectWillChange.send()
+        (shown, keptTitle) = read()
+    }
+}
+
 struct DexView: View {
     let found: [String: String]   // Bloom.rawValue → 처음 만난 날
     var icons: [String: NSImage] = [:]   // 만난 꽃의 그림 (Bloom.rawValue)
-    @State var shown: Bloom?      // 지금 화분에 있는 꽃
-    @State var keptTitle: String? // 쉬고 있는 원래 식물 (꺼낸 꽃이 있을 때)
+    @ObservedObject var pot: DexPot
     var pick: (Bloom?) -> Void = { _ in }
+
+    var shown: Bloom? { pot.shown }
+    var keptTitle: String? { pot.keptTitle }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("새싹 도감 · \(Dex.countLine(found))").font(.title2.bold())
-                    Text("새싹이 다 자라 꽃봉오리가 맺히면 🪴 내 화분 › ✨ 진화하기로 무슨 꽃이 필지 정해요. 도감에 있는 꽃은 다시 나오지 않고, 진화하는 때에 맞는 꽃은 더 잘 나와요. 🔒 히든 꽃은 뽑기로는 나오지 않아요. 수수께끼의 때에 진화하면 반드시 펴요.")
+                    Text("새싹이 다 자라 꽃봉오리가 맺히면 🪴 내 화분 › ✨ 진화하기로 무슨 꽃이 필지 정해요. 도감에 있는 꽃은 다시 나오지 않아요 (다 모으면 모든 꽃이 다시 나와요). 진화하는 때에 맞는 꽃은 더 잘 나와요. 🔒 히든 꽃은 뽑기로는 나오지 않아요. 수수께끼의 때에 진화하면 반드시 펴요.")
                         .font(.callout).foregroundStyle(.secondary)
                     Text("모은 꽃은 🪴 화분에 꺼내 키울 수 있어요. 키우던 식물은 쉬면서 기다리고, 언제든 돌아갈 수 있어요.")
                         .font(.callout).foregroundStyle(.secondary)
@@ -7965,12 +8336,10 @@ struct DexView: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.accentColor, lineWidth: shown == b ? 2 : 0))
     }
 
-    /// 버튼을 누른 뒤 지금 화분 상태를 다시 읽는다 (state 가 바뀌어도 창은 그대로)
-    var refresh: () -> (Bloom?, String?) = { (nil, nil) }
-
+    /// 버튼을 누른 뒤 지금 화분 상태를 다시 읽는다 (창은 그대로)
     func choose(_ b: Bloom?) {
         pick(b)
-        (shown, keptTitle) = refresh()
+        pot.reload()
     }
 
     /// "2026-12-09" → "12월 9일에 만남"
@@ -8157,10 +8526,15 @@ struct SettingsView: View {
             Toggle("☕ 주말은 쉬는 날", isOn: model.bind({ pet.look.weekendOff }, { _ in app.toggleWeekendOff() }))
             let vacation = app.vacationLabel(pet.look)
             valueRow("🏖 휴가", vacation ?? "없음", button: vacation == nil ? "정하기…" : "바꾸기…", app.setVacation)
+            Picker("💰 월급날", selection: model.bind({ pet.look.payday ?? -1 }, app.setPayday)) {
+                Text("안 정함").tag(-1)
+                ForEach(1...31, id: \.self) { Text("\($0)일").tag($0) }
+                Text("말일").tag(0)
+            }
         } header: {
             Text("🗓 일과")
         } footer: {
-            Text("집중은 25분마다 햇빛을 하나 받아요. 쉬는 날·휴가엔 목마르지 않고 연속 물 주기도 끊기지 않아요.").foregroundStyle(.secondary)
+            Text("집중은 25분마다 햇빛을 하나 받아요. 쉬는 날·휴가엔 목마르지 않고 연속 물 주기도 끊기지 않아요. 월급날이 주말이면 앞 금요일에 챙겨요.").foregroundStyle(.secondary)
         }
     }
 
