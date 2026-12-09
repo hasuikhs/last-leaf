@@ -7021,7 +7021,14 @@ final class MeetingWatcher {
     private let store = EKEventStore()
     private var alerted = Set<String>()
     private var timer: Timer?
-    private(set) var authorized = false
+    private var wasAuthorized = false
+    /// 캘린더 권한. 처음 창에서 거절했다가 시스템 설정에서 켜도 바로 따라가도록 그때그때 읽는다
+    var accessStatus: () -> EKAuthorizationStatus = { EKEventStore.authorizationStatus(for: .event) }   // 시험에서 바꿔 끼운다
+    var authorized: Bool {
+        let status = accessStatus()
+        if #available(macOS 14.0, *) { return status == .fullAccess }
+        return ![.notDetermined, .restricted, .denied].contains(status)   // 13: 남은 건 허용뿐
+    }
     var onAlert: ((EKEvent) -> Void)?
     var leadMinutes: () -> Int = { 5 }   // 몇 분 전에 알릴지
     var hidden: Set<String> = []   // 알림에서 뺀 캘린더 id
@@ -7039,11 +7046,8 @@ final class MeetingWatcher {
     }
 
     func start() {
-        let handler: (Bool, Error?) -> Void = { [weak self] granted, _ in
-            DispatchQueue.main.async {
-                self?.authorized = granted
-                self?.check()
-            }
+        let handler: (Bool, Error?) -> Void = { [weak self] _, _ in
+            DispatchQueue.main.async { self?.check() }
         }
         if #available(macOS 14.0, *) {
             store.requestFullAccessToEvents(completion: handler)
@@ -7090,6 +7094,9 @@ final class MeetingWatcher {
     }
 
     func check() {
+        let ok = authorized
+        if ok, !wasAuthorized { store.reset() }   // 나중에 허용되면 권한 없이 읽어 둔 캘린더 목록을 버리고 다시 읽는다
+        wasAuthorized = ok
         for e in upcoming(within: TimeInterval(leadMinutes() * 60)) {
             let key = "\(e.eventIdentifier ?? e.title ?? "")@\(e.startDate.timeIntervalSince1970)"
             guard !alerted.contains(key) else { continue }
