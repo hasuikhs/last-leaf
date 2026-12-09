@@ -261,7 +261,13 @@ struct Look: Codable {
         return total
     }
 
-    /// 휴가가 이미 끝났으면 지운다
+    /// 화면에 보여 줄 휴가: 아직 끝나지 않은 것만 (끝난 휴가는 돌아와 첫 물을 줄 때까지 남아 있다)
+    func activeVacation(today: String) -> (start: String, end: String)? {
+        guard let s = vacationStart, let e = vacationEnd, e >= today else { return nil }
+        return (s, e)
+    }
+
+    /// 휴가가 이미 끝났으면 지운다. 돌아와 첫 물을 준 뒤에 부른다: 그 전에 지우면 연속 기록이 휴가를 건너뛰지 못한다
     mutating func dropPastVacation(today: String) -> Bool {
         guard let e = vacationEnd, e < today else { return false }
         vacationStart = nil; vacationEnd = nil
@@ -2406,8 +2412,7 @@ final class Pet: NSObject {
 
         // 휴가 인사: 다녀오면 반기고, 휴가 전날 퇴근길엔 배웅한다
         if let end = look.vacationEnd, today > end, look.vacationNote != "back:\(end)", !offDuty, canChat, state != .sleeping, hour >= Config.nightEnd {
-            look.vacationNote = "back:\(end)"
-            _ = look.dropPastVacation(today: today)
+            look.vacationNote = "back:\(end)"   // 기간은 남겨 둔다: 오늘 물을 줄 때 연속 기록이 휴가를 건너뛴다
             look.save()
             say("🏖 휴가 잘 다녀오셨어요?\n보고 싶었어요!", duration: 10)
             jump(height: 380)
@@ -2736,6 +2741,7 @@ final class Pet: NSObject {
         let wiltBefore = CGFloat(min(1, growth.neglect / Config.neglectPerLeaf))
         let change = growth.watered(today: dayString(now), yesterday: yesterday)
         if let gift = look.recordStreak(growth.streak) { pendingGift = gift }
+        if look.dropPastVacation(today: dayString(now)) { look.save() }
         if wasLastLeaf {
             startRevive(from: wiltBefore, change: change)
         } else if change != nil {
@@ -3271,6 +3277,7 @@ final class Pet: NSObject {
                 let soggyChange = growth.handWatered(today: dayString(now), thirsty: feedThirsty)
                 let change = growth.watered(today: dayString(now), yesterday: yesterday)
                 if let gift = look.recordStreak(growth.streak) { pendingGift = gift }
+                if look.dropPastVacation(today: dayString(now)) { look.save() }
                 if let soggyChange {
                     applyGrowth(soggyChange)                     // 물을 너무 자주 주면 그 얘기부터
                 } else if wasLastLeaf {
@@ -7014,7 +7021,14 @@ final class MeetingWatcher {
     private let store = EKEventStore()
     private var alerted = Set<String>()
     private var timer: Timer?
-    private(set) var authorized = false
+    private var wasAuthorized = false
+    /// 캘린더 권한. 처음 창에서 거절했다가 시스템 설정에서 켜도 바로 따라가도록 그때그때 읽는다
+    var accessStatus: () -> EKAuthorizationStatus = { EKEventStore.authorizationStatus(for: .event) }   // 시험에서 바꿔 끼운다
+    var authorized: Bool {
+        let status = accessStatus()
+        if #available(macOS 14.0, *) { return status == .fullAccess }
+        return ![.notDetermined, .restricted, .denied].contains(status)   // 13: 남은 건 허용뿐
+    }
     var onAlert: ((EKEvent) -> Void)?
     var leadMinutes: () -> Int = { 5 }   // 몇 분 전에 알릴지
     var hidden: Set<String> = []   // 알림에서 뺀 캘린더 id
@@ -7032,11 +7046,8 @@ final class MeetingWatcher {
     }
 
     func start() {
-        let handler: (Bool, Error?) -> Void = { [weak self] granted, _ in
-            DispatchQueue.main.async {
-                self?.authorized = granted
-                self?.check()
-            }
+        let handler: (Bool, Error?) -> Void = { [weak self] _, _ in
+            DispatchQueue.main.async { self?.check() }
         }
         if #available(macOS 14.0, *) {
             store.requestFullAccessToEvents(completion: handler)
@@ -7083,6 +7094,9 @@ final class MeetingWatcher {
     }
 
     func check() {
+        let ok = authorized
+        if ok, !wasAuthorized { store.reset() }   // 나중에 허용되면 권한 없이 읽어 둔 캘린더 목록을 버리고 다시 읽는다
+        wasAuthorized = ok
         for e in upcoming(within: TimeInterval(leadMinutes() * 60)) {
             let key = "\(e.eventIdentifier ?? e.title ?? "")@\(e.startDate.timeIntervalSince1970)"
             guard !alerted.contains(key) else { continue }
@@ -7135,7 +7149,12 @@ enum PresentationDetector {
     static let systemOwners: Set<String> = ["Window Server", "Dock", "WindowManager", "Control Center", "Notification Center",
                                             "SystemUIServer", "Spotlight", "loginwindow", "screencaptureui", "TextInputMenuAgent"]
 
-    static func isPresenting(windows: [[String: Any]], screen: CGRect, ownPID: pid_t, frontPID: pid_t?) -> Bool {
+    /// topInset: 노치 줄 높이. 노치 있는 MacBook 에선 전체화면 창이 노치 아래부터 화면 끝까지만 덮는다
+    static func isPresenting(windows: [[String: Any]], screen: CGRect, topInset: CGFloat = 0, ownPID: pid_t, frontPID: pid_t?) -> Bool {
+        let belowNotch = CGRect(x: screen.minX, y: screen.minY + topInset, width: screen.width, height: screen.height - topInset)
+        func covers(_ b: CGRect, _ area: CGRect) -> Bool {
+            abs(b.minX - area.minX) <= 2 && abs(b.minY - area.minY) <= 2 && abs(b.width - area.width) <= 2 && abs(b.height - area.height) <= 2
+        }
         for w in windows {
             guard let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid != ownPID,
                   let owner = w[kCGWindowOwnerName as String] as? String, !systemOwners.contains(owner),
@@ -7143,8 +7162,7 @@ enum PresentationDetector {
                   let boundsDict = w[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
             let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
-            guard alpha > 0, abs(bounds.minX - screen.minX) <= 2, abs(bounds.minY - screen.minY) <= 2,
-                  abs(bounds.width - screen.width) <= 2, abs(bounds.height - screen.height) <= 2 else { continue }
+            guard alpha > 0, covers(bounds, screen) || (topInset > 0 && covers(bounds, belowNotch)) else { continue }
             if layer == 0, pid == frontPID { return true }                               // 전체화면 앱·발표·영상
             if layer > 0, sharingApps.contains(where: { owner.hasPrefix($0) }) { return true }   // 화면 공유 테두리
         }
@@ -7169,7 +7187,8 @@ enum PresentationDetector {
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
         else { return false }
         if isMirrored(screen) { return true }
-        return isPresenting(windows: list, screen: cgFrame(of: screen), ownPID: ProcessInfo.processInfo.processIdentifier,
+        return isPresenting(windows: list, screen: cgFrame(of: screen), topInset: screen.safeAreaInsets.top,
+                            ownPID: ProcessInfo.processInfo.processIdentifier,
                             frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
     }
 }
@@ -7657,9 +7676,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.replant()
     }
 
-    /// "12월 24일 ~ 12월 31일" (하루면 "12월 24일")
+    /// "12월 24일 ~ 12월 31일" (하루면 "12월 24일"). 이미 끝난 휴가는 없는 것으로 본다
     func vacationLabel(_ look: Look) -> String? {
-        guard let s = look.vacationStart, let e = look.vacationEnd else { return nil }
+        guard let (s, e) = look.activeVacation(today: pet.dayString(pet.clock())) else { return nil }
         let md = { (d: String) in self.birthdayLabel(String(d.suffix(5))) ?? d }
         return s == e ? md(s) : "\(md(s)) ~ \(md(e))"
     }
@@ -7850,7 +7869,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func setVacation() {
-        let current = pet.look.vacationStart.flatMap { s in pet.look.vacationEnd.map { "\(s.suffix(5)) ~ \($0.suffix(5))" } } ?? ""
+        let current = pet.look.activeVacation(today: pet.dayString(pet.clock())).map { "\($0.start.suffix(5)) ~ \($0.end.suffix(5))" } ?? ""
         guard let text = ask("휴가 기간", "첫날 ~ 마지막 날을 적어 주세요. 비워 두고 확인하면 지워요.\n휴가 중엔 목마르지 않고, 연속 물 주기도 끊기지 않아요.\n회의·스트레칭·물·시각 알림도 쉬어요.",
                              value: current, placeholder: "예: 12-24 ~ 12-31") else { return }
         if text.isEmpty {
