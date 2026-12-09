@@ -7149,7 +7149,12 @@ enum PresentationDetector {
     static let systemOwners: Set<String> = ["Window Server", "Dock", "WindowManager", "Control Center", "Notification Center",
                                             "SystemUIServer", "Spotlight", "loginwindow", "screencaptureui", "TextInputMenuAgent"]
 
-    static func isPresenting(windows: [[String: Any]], screen: CGRect, ownPID: pid_t, frontPID: pid_t?) -> Bool {
+    /// topInset: 노치 줄 높이. 노치 있는 MacBook 에선 전체화면 창이 노치 아래부터 화면 끝까지만 덮는다
+    static func isPresenting(windows: [[String: Any]], screen: CGRect, topInset: CGFloat = 0, ownPID: pid_t, frontPID: pid_t?) -> Bool {
+        let belowNotch = CGRect(x: screen.minX, y: screen.minY + topInset, width: screen.width, height: screen.height - topInset)
+        func covers(_ b: CGRect, _ area: CGRect) -> Bool {
+            abs(b.minX - area.minX) <= 2 && abs(b.minY - area.minY) <= 2 && abs(b.width - area.width) <= 2 && abs(b.height - area.height) <= 2
+        }
         for w in windows {
             guard let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid != ownPID,
                   let owner = w[kCGWindowOwnerName as String] as? String, !systemOwners.contains(owner),
@@ -7157,8 +7162,7 @@ enum PresentationDetector {
                   let boundsDict = w[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
             let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
-            guard alpha > 0, abs(bounds.minX - screen.minX) <= 2, abs(bounds.minY - screen.minY) <= 2,
-                  abs(bounds.width - screen.width) <= 2, abs(bounds.height - screen.height) <= 2 else { continue }
+            guard alpha > 0, covers(bounds, screen) || (topInset > 0 && covers(bounds, belowNotch)) else { continue }
             if layer == 0, pid == frontPID { return true }                               // 전체화면 앱·발표·영상
             if layer > 0, sharingApps.contains(where: { owner.hasPrefix($0) }) { return true }   // 화면 공유 테두리
         }
@@ -7183,7 +7187,8 @@ enum PresentationDetector {
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
         else { return false }
         if isMirrored(screen) { return true }
-        return isPresenting(windows: list, screen: cgFrame(of: screen), ownPID: ProcessInfo.processInfo.processIdentifier,
+        return isPresenting(windows: list, screen: cgFrame(of: screen), topInset: screen.safeAreaInsets.top,
+                            ownPID: ProcessInfo.processInfo.processIdentifier,
                             frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
     }
 }
