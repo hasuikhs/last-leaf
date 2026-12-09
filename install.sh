@@ -53,4 +53,8 @@ launchctl bootstrap "gui/$UID" "$PLIST"
 mkdir -p "$HOME/.local/bin"
 ln -sf "$DEST/Contents/MacOS/LastLeaf" "$HOME/.local/bin/leaf"
 echo "터미널 명령: ~/.local/bin/leaf (leaf help)"
+if [[ ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
+  echo "leaf 를 바로 쓰려면 아래 줄을 한 번 실행하고 터미널을 새로 열어요:"
+  echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc"
+fi
 echo "설치 완료: $DEST (로그인 시 자동 실행)"
