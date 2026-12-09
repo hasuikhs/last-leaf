@@ -261,7 +261,13 @@ struct Look: Codable {
         return total
     }
 
-    /// 휴가가 이미 끝났으면 지운다
+    /// 화면에 보여 줄 휴가: 아직 끝나지 않은 것만 (끝난 휴가는 돌아와 첫 물을 줄 때까지 남아 있다)
+    func activeVacation(today: String) -> (start: String, end: String)? {
+        guard let s = vacationStart, let e = vacationEnd, e >= today else { return nil }
+        return (s, e)
+    }
+
+    /// 휴가가 이미 끝났으면 지운다. 돌아와 첫 물을 준 뒤에 부른다: 그 전에 지우면 연속 기록이 휴가를 건너뛰지 못한다
     mutating func dropPastVacation(today: String) -> Bool {
         guard let e = vacationEnd, e < today else { return false }
         vacationStart = nil; vacationEnd = nil
@@ -2406,8 +2412,7 @@ final class Pet: NSObject {
 
         // 휴가 인사: 다녀오면 반기고, 휴가 전날 퇴근길엔 배웅한다
         if let end = look.vacationEnd, today > end, look.vacationNote != "back:\(end)", !offDuty, canChat, state != .sleeping, hour >= Config.nightEnd {
-            look.vacationNote = "back:\(end)"
-            _ = look.dropPastVacation(today: today)
+            look.vacationNote = "back:\(end)"   // 기간은 남겨 둔다: 오늘 물을 줄 때 연속 기록이 휴가를 건너뛴다
             look.save()
             say("🏖 휴가 잘 다녀오셨어요?\n보고 싶었어요!", duration: 10)
             jump(height: 380)
@@ -2736,6 +2741,7 @@ final class Pet: NSObject {
         let wiltBefore = CGFloat(min(1, growth.neglect / Config.neglectPerLeaf))
         let change = growth.watered(today: dayString(now), yesterday: yesterday)
         if let gift = look.recordStreak(growth.streak) { pendingGift = gift }
+        if look.dropPastVacation(today: dayString(now)) { look.save() }
         if wasLastLeaf {
             startRevive(from: wiltBefore, change: change)
         } else if change != nil {
@@ -3271,6 +3277,7 @@ final class Pet: NSObject {
                 let soggyChange = growth.handWatered(today: dayString(now), thirsty: feedThirsty)
                 let change = growth.watered(today: dayString(now), yesterday: yesterday)
                 if let gift = look.recordStreak(growth.streak) { pendingGift = gift }
+                if look.dropPastVacation(today: dayString(now)) { look.save() }
                 if let soggyChange {
                     applyGrowth(soggyChange)                     // 물을 너무 자주 주면 그 얘기부터
                 } else if wasLastLeaf {
@@ -7657,9 +7664,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.replant()
     }
 
-    /// "12월 24일 ~ 12월 31일" (하루면 "12월 24일")
+    /// "12월 24일 ~ 12월 31일" (하루면 "12월 24일"). 이미 끝난 휴가는 없는 것으로 본다
     func vacationLabel(_ look: Look) -> String? {
-        guard let s = look.vacationStart, let e = look.vacationEnd else { return nil }
+        guard let (s, e) = look.activeVacation(today: pet.dayString(pet.clock())) else { return nil }
         let md = { (d: String) in self.birthdayLabel(String(d.suffix(5))) ?? d }
         return s == e ? md(s) : "\(md(s)) ~ \(md(e))"
     }
@@ -7850,7 +7857,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func setVacation() {
-        let current = pet.look.vacationStart.flatMap { s in pet.look.vacationEnd.map { "\(s.suffix(5)) ~ \($0.suffix(5))" } } ?? ""
+        let current = pet.look.activeVacation(today: pet.dayString(pet.clock())).map { "\($0.start.suffix(5)) ~ \($0.end.suffix(5))" } ?? ""
         guard let text = ask("휴가 기간", "첫날 ~ 마지막 날을 적어 주세요. 비워 두고 확인하면 지워요.\n휴가 중엔 목마르지 않고, 연속 물 주기도 끊기지 않아요.\n회의·스트레칭·물·시각 알림도 쉬어요.",
                              value: current, placeholder: "예: 12-24 ~ 12-31") else { return }
         if text.isEmpty {
