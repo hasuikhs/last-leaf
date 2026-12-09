@@ -4,7 +4,7 @@
 set -e
 cd "$(dirname "$0")"
 
-VERSION="1.1"
+VERSION="1.2"
 APP="build/LastLeaf.app"
 rm -rf "$APP" "build/마지막잎새.app"   # 예전 이름으로 빌드한 것도 치운다
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
